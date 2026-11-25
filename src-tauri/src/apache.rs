@@ -1,5 +1,6 @@
 use crate::{
     local::{CREATE_NO_WINDOW, read_tail, resolve_folder},
+    php_config,
     projects::{self, Project, Site},
 };
 use serde::Serialize;
@@ -285,13 +286,13 @@ fn prepare_workspace(
             "<!doctype html><meta charset=\"utf-8\"><title>Volt PHP demo</title><h1>Volt PHP is running</h1><p>PHP <?= PHP_VERSION ?></p><!-- <?= strrev('{reversed}') ?> -->"
         ),
     )?;
-    let mut ini = "expose_php=Off\ndisplay_errors=Off\nlog_errors=On\n".to_owned();
-    if php.join("ext/php_pdo_mysql.dll").is_file() {
-        let extension_dir = config_path(&php.join("ext"))?;
-        ini.push_str(&format!(
-            "extension_dir=\"{extension_dir}\"\nextension=php_pdo_mysql.dll\n"
-        ));
-    }
+    let extension_dir = config_path(&php.join("ext"))?;
+    let ini = php_config::extensions(
+        php,
+        format!(
+            "expose_php=Off\ndisplay_errors=Off\nlog_errors=On\nextension_dir=\"{extension_dir}\"\n"
+        ),
+    );
     fs::write(root.join("php.ini"), ini)?;
     let apache = config_path(apache)?;
     let php = config_path(php)?;
@@ -406,6 +407,10 @@ fn php_responds(marker: &str) -> io::Result<bool> {
                 && body.contains(&format!("<!-- {marker} -->"))
         }))
 }
+
+#[cfg(test)]
+#[path = "laravel_smoke.rs"]
+mod laravel_smoke;
 
 #[cfg(test)]
 mod tests {

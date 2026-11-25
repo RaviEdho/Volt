@@ -1,4 +1,4 @@
-use crate::local::CREATE_NO_WINDOW;
+use crate::{local::CREATE_NO_WINDOW, php_config};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -13,7 +13,12 @@ use std::{
 mod catalog;
 #[path = "composer.rs"]
 mod composer;
-pub use composer::{COMPOSER_DIR, composer_folder, install_composer};
+#[path = "download.rs"]
+mod download;
+use composer::PHAR;
+pub use composer::{COMPOSER_DIR, LAUNCHER, LAUNCHER_DIR, sync_launcher as sync_composer_launcher};
+pub use download::Downloads;
+use download::download;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
@@ -21,22 +26,88 @@ pub enum Runtime {
     Php,
     Apache,
     Mysql,
+    Composer,
 }
 
-pub const RUNTIMES: [Runtime; 3] = [Runtime::Php, Runtime::Apache, Runtime::Mysql];
+pub const RUNTIMES: [Runtime; 4] = [
+    Runtime::Php,
+    Runtime::Apache,
+    Runtime::Mysql,
+    Runtime::Composer,
+];
 
 pub const LEGACY: &str = "legacy";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Artifact {
+    Runtime,
+    Composer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(
+    tag = "phase",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum InstallProgress {
+    Downloading {
+        artifact: Artifact,
+        id: u32,
+        downloaded_bytes: u64,
+        total_bytes: u64,
+    },
+    Verifying {
+        artifact: Artifact,
+    },
+    Installing,
+}
+
+#[derive(Debug)]
+pub enum InstallError {
+    Cancelled,
+    Failed(String),
+}
+
+impl From<String> for InstallError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<&str> for InstallError {
+    fn from(error: &str) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+impl InstallError {
+    fn context(self, message: impl FnOnce(String) -> String) -> Self {
+        match self {
+            Self::Cancelled => self,
+            Self::Failed(error) => Self::Failed(message(error)),
+        }
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeStatus {
     id: Runtime,
     folder: PathBuf,
-    downloads: Vec<&'static str>,
+    downloads: Vec<DownloadOption>,
     versions: Vec<String>,
     active_version: Option<String>,
     active_folder: Option<PathBuf>,
-    composer_installed: bool,
+    php_cli_configured: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DownloadOption {
+    version: &'static str,
+    size_bytes: u64,
 }
 
 impl Runtime {
@@ -45,20 +116,21 @@ impl Runtime {
             Self::Php => "php",
             Self::Apache => "apache",
             Self::Mysql => "mysql",
+            Self::Composer => "composer",
         }
     }
 
     pub fn folder(self, root: &Path, version: &str) -> Option<PathBuf> {
         let base = root.join(self.name());
         if version == LEGACY {
-            return Some(base);
+            return (self != Self::Composer).then_some(base);
         }
         self.supports(version).then(|| base.join(version))
     }
 
     pub fn binaries_dir(self, folder: &Path) -> PathBuf {
         match self {
-            Self::Php => folder.to_path_buf(),
+            Self::Php | Self::Composer => folder.to_path_buf(),
             _ => folder.join("bin"),
         }
     }
@@ -71,6 +143,7 @@ impl Runtime {
             Self::Php => major == 8,
             Self::Apache => (major, minor) == (2, 4),
             Self::Mysql => (major, minor) == (8, 4),
+            Self::Composer => major == 2,
         }
     }
 
@@ -96,6 +169,7 @@ impl Runtime {
                 "modules/mod_mime.so",
             ],
             Self::Mysql => &["bin/mysqld.exe", "bin/mysql.exe"],
+            Self::Composer => &[PHAR],
         }
     }
 
@@ -128,6 +202,7 @@ impl Runtime {
             Self::Php => ("php.exe", &["-n", "-v"], "PHP "),
             Self::Apache => ("bin/httpd.exe", &["-v"], "Apache/"),
             Self::Mysql => ("bin/mysqld.exe", &["--no-defaults", "--version"], " Ver "),
+            Self::Composer => return Err("Detecting a Composer version requires PHP.".into()),
         };
         let output = Command::new(folder.join(exe))
             .args(args)
@@ -144,6 +219,7 @@ impl Runtime {
             Self::Php => version.contains("ZTS") && version.contains("x64"),
             Self::Apache => version.contains("Win64"),
             Self::Mysql => version.contains("Win64") && !version.contains("MariaDB"),
+            Self::Composer => unreachable!(),
         };
         if let Some(detected) = detected.filter(|_| output.status.success() && compatible) {
             Ok(detected.to_owned())
@@ -253,20 +329,24 @@ pub fn status(root: &Path, selection: &Selection) -> Vec<RuntimeStatus> {
             let active_folder = active_version
                 .as_deref()
                 .and_then(|version| id.installed_folder(root, version));
-            let composer_installed =
-                id == Runtime::Php && active_folder.as_deref().and_then(composer_folder).is_some();
             RuntimeStatus {
                 id,
                 folder: root.join(id.name()),
                 downloads: id
                     .packages()
                     .iter()
-                    .map(|package| package.version)
+                    .map(|package| DownloadOption {
+                        version: package.version,
+                        size_bytes: package.size_bytes,
+                    })
                     .collect(),
                 versions: versions(root, id),
+                php_cli_configured: id == Runtime::Php
+                    && active_folder
+                        .as_deref()
+                        .is_some_and(php_config::has_cli_ini),
                 active_version,
                 active_folder,
-                composer_installed,
             }
         })
         .collect()
@@ -285,7 +365,9 @@ pub fn install(
     runtime: Runtime,
     version: Option<String>,
     source: Option<String>,
-) -> Result<String, String> {
+    downloads: &Downloads,
+    mut report: impl FnMut(InstallProgress),
+) -> Result<String, InstallError> {
     prepare(root)?;
     let parent = root.join(runtime.name());
     prepare(&parent)?;
@@ -300,6 +382,9 @@ pub fn install(
             Some(package)
         }
         (None, Some(_)) => None,
+        _ if runtime == Runtime::Composer => {
+            return Err("Choose a Composer version to download or a PHAR to import.".into());
+        }
         _ => return Err("Choose a version to download or a ZIP or folder to import.".into()),
     };
     let temp = tempfile::Builder::new()
@@ -309,6 +394,27 @@ pub fn install(
     let staging = temp.path().join("runtime");
     fs::create_dir(&staging).map_err(|error| error.to_string())?;
     let staging = dunce::canonicalize(staging).map_err(|error| error.to_string())?;
+    if runtime == Runtime::Composer {
+        let detected = if let Some(package) = package {
+            // The checksum identifies the release without having to run PHP.
+            download(
+                package.url,
+                package.sha256,
+                package.size_bytes,
+                &staging.join(PHAR),
+                Artifact::Composer,
+                downloads,
+                &mut report,
+            )?;
+            report(InstallProgress::Installing);
+            package.version.to_owned()
+        } else {
+            report(InstallProgress::Installing);
+            composer::stage_import(root, &source.expect("validated import"), &staging)?
+        };
+        promote(&staging, &parent.join(&detected))?;
+        return Ok(detected);
+    }
     let staged_runtime = if let Some(source) = source {
         let source = resolve_import(&source)?;
         if source.is_dir() {
@@ -325,7 +431,8 @@ pub fn install(
                     "Select the extracted {} folder containing {}.",
                     runtime.name(),
                     runtime.required_files().join(", ")
-                ));
+                )
+                .into());
             }
             copy_runtime(runtime, &source, &staging)
                 .map_err(|error| format!("Could not import the runtime: {error}"))?;
@@ -336,9 +443,21 @@ pub fn install(
     } else {
         if let Some(package) = package {
             let archive = temp.path().join("download.zip");
-            download(package.url, package.sha256, &archive).map_err(|error| {
-                format!("{error} You can also import a ZIP file or extracted folder.")
+            download(
+                package.url,
+                package.sha256,
+                package.size_bytes,
+                &archive,
+                Artifact::Runtime,
+                downloads,
+                &mut report,
+            )
+            .map_err(|error| {
+                error.context(|error| {
+                    format!("{error} You can also import a ZIP file or extracted folder.")
+                })
             })?;
+            report(InstallProgress::Installing);
             extract(&archive, &staging, package.archive_root)
                 .map_err(|error| format!("Could not extract the verified ZIP: {error}"))?;
         }
@@ -348,19 +467,24 @@ pub fn install(
     if package.is_some_and(|package| package.version != detected) {
         return Err(format!(
             "The archive reports version {detected}, which doesn’t match the catalog."
-        ));
+        )
+        .into());
     }
-    let destination = parent.join(&detected);
-    destination_available(&destination)?;
     if runtime == Runtime::Php {
-        install_composer(&staged_runtime)?;
+        php_config::create_cli_ini(&staged_runtime)
+            .map_err(|error| format!("Could not create PHP CLI configuration: {error}"))?;
     }
-    if destination.is_dir() {
-        fs::remove_dir(&destination).map_err(|error| error.to_string())?;
-    }
-    fs::rename(staged_runtime, destination)
-        .map_err(|error| format!("Could not install the staged runtime: {error}"))?;
+    promote(&staged_runtime, &parent.join(&detected))?;
     Ok(detected)
+}
+
+fn promote(staging: &Path, destination: &Path) -> Result<(), String> {
+    destination_available(destination)?;
+    if destination.is_dir() {
+        fs::remove_dir(destination).map_err(|error| error.to_string())?;
+    }
+    fs::rename(staging, destination)
+        .map_err(|error| format!("Could not install the staged runtime: {error}"))
 }
 
 fn resolve_import(source: &str) -> Result<PathBuf, String> {
@@ -477,7 +601,7 @@ fn copy_runtime(runtime: Runtime, source: &Path, staging: &Path) -> io::Result<(
                 || match runtime {
                     Runtime::Php => !entry.file_name().eq_ignore_ascii_case(COMPOSER_DIR),
                     Runtime::Mysql => !is_mysql_state(entry.file_name()),
-                    Runtime::Apache => true,
+                    Runtime::Apache | Runtime::Composer => true,
                 }
         });
     for entry in entries {
@@ -503,45 +627,6 @@ fn copy_runtime(runtime: Runtime, source: &Path, staging: &Path) -> io::Result<(
         }
     }
     Ok(())
-}
-
-fn download(url: &str, sha256: &str, path: &Path) -> Result<(), String> {
-    let curl = crate::local::system_directory()
-        .map_err(|error| error.to_string())?
-        .join("curl.exe");
-    let result = Command::new(curl)
-        .args([
-            "-q",
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--max-redirs",
-            "5",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--connect-timeout",
-            "20",
-            "--max-time",
-            "900",
-            "--max-filesize",
-            "536870912",
-            "--output",
-        ])
-        .arg(path)
-        .arg(url)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|error| format!("Could not use Windows curl.exe: {error}"))?;
-    if !result.status.success() {
-        return Err(format!(
-            "Download failed: {}.",
-            String::from_utf8_lossy(&result.stderr).trim()
-        ));
-    }
-    verify_hash(path, sha256)
 }
 
 fn verify_hash(path: &Path, expected: &str) -> Result<(), String> {
@@ -797,54 +882,113 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "downloads the pinned PHP and Composer builds and requires the VC++ x64 runtime"]
-    fn downloads_php_with_composer_and_runs_it() {
+    #[ignore = "downloads pinned Composer and PHP builds and requires the VC++ x64 runtime"]
+    fn installs_imports_and_switches_composer() {
         let sandbox = tempfile::Builder::new()
-            .prefix("Volt test ")
+            .prefix("Volt's Composer test ")
             .tempdir()
             .unwrap();
         let root = sandbox.path().join("runtimes");
-        let version = install(
+        let downloads = Downloads::default();
+        let download_release = |root: &Path, id: Runtime, version: &str| {
+            install(root, id, Some(version.into()), None, &downloads, |_| {}).unwrap()
+        };
+        let version = download_release(
             &root,
-            Runtime::Php,
-            Some(Runtime::Php.packages()[0].version.into()),
+            Runtime::Composer,
+            Runtime::Composer.packages()[0].version,
+        );
+        let mut selection = load_selection(&root).unwrap();
+        assert_eq!(versions(&root, Runtime::Composer), [version.as_str()]);
+        assert!(sync_composer_launcher(&root, &selection).unwrap().is_none());
+
+        let php_version = download_release(&root, Runtime::Php, Runtime::Php.packages()[0].version);
+        let php = Runtime::Php.installed_folder(&root, &php_version).unwrap();
+        assert!(!php.join(COMPOSER_DIR).exists());
+        selection = load_selection(&root).unwrap();
+        let launcher = sync_composer_launcher(&root, &selection)
+            .unwrap()
+            .unwrap()
+            .join(LAUNCHER);
+        let run_composer = |version: &str| {
+            let output = Command::new(&launcher)
+                .args(["--version", "--no-ansi", "--no-plugins", "--no-scripts"])
+                .current_dir(sandbox.path())
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                output.status.success() && text.contains(&format!("Composer version {version} ")),
+                "{text}"
+            );
+            assert!(!text.contains("PHP Startup:"), "{text}");
+            text
+        };
+        assert!(run_composer(&version).contains(&format!("PHP version {php_version}")));
+
+        let other = Runtime::Composer.packages().last().unwrap().version;
+        let depot = sandbox.path().join("source");
+        download_release(&depot, Runtime::Composer, other);
+        let source = Runtime::Composer
+            .installed_folder(&depot, other)
+            .unwrap()
+            .join(PHAR);
+        assert_eq!(
+            install(
+                &root,
+                Runtime::Composer,
+                None,
+                Some(source.display().to_string()),
+                &downloads,
+                |_| {}
+            )
+            .unwrap(),
+            other
+        );
+        assert_eq!(
+            versions(&root, Runtime::Composer),
+            [version.as_str(), other]
+        );
+        assert_eq!(load_selection(&root).unwrap()[&Runtime::Composer], version);
+        selection.insert(Runtime::Composer, other.into());
+        save_selection(&root, &selection).unwrap();
+        fs::remove_file(php.join("php.ini")).unwrap(); // Exercise the launcher's CLI defaults.
+        sync_composer_launcher(&root, &selection).unwrap();
+        run_composer(other);
+    }
+
+    #[test]
+    fn cancels_composer_download_without_installing_files() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path();
+        let downloads = Downloads::default();
+        let result = install(
+            root,
+            Runtime::Composer,
+            Some(Runtime::Composer.packages()[0].version.into()),
             None,
-        )
-        .unwrap();
-        let php = Runtime::Php.installed_folder(&root, &version).unwrap();
-        let tools = composer_folder(&php).unwrap();
-        let output = Command::new(tools.join("composer.bat"))
-            .args(["--version", "--no-ansi", "--no-plugins", "--no-scripts"])
-            .current_dir(sandbox.path())
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success()
-                && (stdout.contains("Composer version 2.")
-                    || stderr.contains("Composer version 2.")),
-            "{output:?}"
+            &downloads,
+            |progress| {
+                if let InstallProgress::Downloading {
+                    artifact: Artifact::Composer,
+                    id,
+                    ..
+                } = progress
+                {
+                    assert!(downloads.cancel(id));
+                }
+            },
         );
+        assert!(matches!(result, Err(InstallError::Cancelled)));
+        assert!(versions(root, Runtime::Composer).is_empty());
         assert!(
-            stderr.contains(&format!("PHP version {version}"))
-                || stdout.contains(&format!("PHP version {version}")),
-            "{stdout}\n{stderr}"
-        );
-        let output = Command::new(php.join("php.exe"))
-            .arg("-c")
-            .arg(tools.join("composer.ini"))
-            .arg("-d")
-            .arg(format!("extension_dir={}", php.join("ext").display()))
-            .args(["--ri", "openssl"])
-            .current_dir(sandbox.path())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            fs::read_dir(root)
+                .unwrap()
+                .all(|entry| entry.unwrap().file_name() == "composer")
         );
     }
 
@@ -858,9 +1002,17 @@ mod tests {
                 for package in runtime.packages() {
                     let root = &downloads;
                     scope.spawn(move || {
-                        install(root, runtime, Some(package.version.into()), None).unwrap_or_else(
-                            |error| panic!("{runtime:?} {}: {error}", package.version),
-                        );
+                        install(
+                            root,
+                            runtime,
+                            Some(package.version.into()),
+                            None,
+                            &Downloads::default(),
+                            |_| {},
+                        )
+                        .unwrap_or_else(|error| {
+                            panic!("{runtime:?} {}: {error:?}", package.version)
+                        });
                         assert!(runtime.installed_folder(root, package.version).is_some());
                     });
                 }
@@ -872,11 +1024,14 @@ mod tests {
             Runtime::Php,
             None,
             Some(downloads.join("php/8.3.37").display().to_string()),
+            &Downloads::default(),
+            |_| {},
         )
         .unwrap();
         assert_eq!(version, "8.3.37");
         let php = Runtime::Php.installed_folder(&imports, &version).unwrap();
-        assert!(composer_folder(&php).is_some());
+        assert!(!php.join(COMPOSER_DIR).exists());
+        assert!(php_config::has_cli_ini(&php));
         assert_eq!(versions(&downloads, Runtime::Php), ["8.4.28", "8.3.37"]);
     }
 }

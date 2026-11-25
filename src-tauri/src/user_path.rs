@@ -1,4 +1,4 @@
-use crate::runtime::{self, COMPOSER_DIR, LEGACY, RUNTIMES, Runtime, Selection};
+use crate::runtime::{self, COMPOSER_DIR, LAUNCHER_DIR, LEGACY, RUNTIMES, Runtime, Selection};
 use sha2::{Digest, Sha256};
 use std::{fmt::Write, io, path::Path};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -31,7 +31,12 @@ pub fn enabled(root: &Path) -> io::Result<bool> {
     }
 }
 
-pub fn sync(root: &Path, choice: Option<bool>, selection: &Selection) -> io::Result<bool> {
+pub fn sync(
+    root: &Path,
+    choice: Option<bool>,
+    selection: &Selection,
+    composer: Option<&Path>,
+) -> io::Result<bool> {
     let was_enabled = enabled(root)?;
     let enabled = choice.unwrap_or(was_enabled);
     if choice.is_none() && !enabled {
@@ -40,7 +45,15 @@ pub fn sync(root: &Path, choice: Option<bool>, selection: &Selection) -> io::Res
     let user = RegKey::predef(HKEY_CURRENT_USER);
     let (settings, _) = user.create_subkey(settings_key(root))?;
     let (environment, _) = user.create_subkey("Environment")?;
-    if sync_keys(root, choice, enabled, selection, &settings, &environment)? {
+    if sync_keys(
+        root,
+        choice,
+        enabled,
+        selection,
+        composer,
+        &settings,
+        &environment,
+    )? {
         notify();
     }
     Ok(enabled)
@@ -51,6 +64,7 @@ fn sync_keys(
     choice: Option<bool>,
     enabled: bool,
     selection: &Selection,
+    composer: Option<&Path>,
     settings: &RegKey,
     environment: &RegKey,
 ) -> io::Result<bool> {
@@ -71,19 +85,16 @@ fn sync_keys(
     // Only manage fixed paths under this Volt installation, never external import sources.
     let mut desired = Vec::new();
     if enabled {
-        for id in RUNTIMES {
-            if let Some(folder) = runtime::active_folder(root, id, selection) {
-                let composer = if id == Runtime::Php {
-                    runtime::composer_folder(&folder)
-                } else {
-                    None
-                };
-                for path in std::iter::once(id.binaries_dir(&folder)).chain(composer) {
-                    let path = path.to_str().filter(|path| !path.contains([';', '"', '%']))
-                        .ok_or_else(|| io::Error::other("Volt’s runtime directory contains characters that cannot be safely added to PATH."))?;
-                    desired.push(path.to_owned());
-                }
-            }
+        let runtime_dirs = RUNTIMES
+            .into_iter()
+            .filter(|id| *id != Runtime::Composer)
+            .filter_map(|id| {
+                runtime::active_folder(root, id, selection).map(|folder| id.binaries_dir(&folder))
+            });
+        for path in runtime_dirs.chain(composer.map(Path::to_path_buf)) {
+            let path = path.to_str().filter(|path| !path.contains([';', '"', '%']))
+                .ok_or_else(|| io::Error::other("Volt’s runtime directory contains characters that cannot be safely added to PATH."))?;
+            desired.push(path.to_owned());
         }
     }
     let mut previous_owned = read::<Vec<String>>(settings, OWNED)?.unwrap_or_default();
@@ -139,6 +150,7 @@ fn managed_path(root: &Path, path: &Path) -> bool {
     RUNTIMES.into_iter().any(|id| {
         let base = root.join(id.name());
         let folder = match id {
+            Runtime::Composer => return path == base.join(LAUNCHER_DIR),
             Runtime::Php if path.file_name().is_some_and(|name| name == COMPOSER_DIR) => {
                 let Some(parent) = path.parent() else {
                     return false;
@@ -246,12 +258,21 @@ mod tests {
     }
 
     #[test]
-    fn composer_path_is_managed_only_inside_volt_php_installs() {
+    fn composer_path_is_managed_only_for_the_launcher_and_legacy_bundles() {
         let root = Path::new(r"C:\Volt\runtimes");
-        for folder in [r"php\volt-composer", r"php\8.4.28\volt-composer"] {
+        for folder in [
+            r"composer\bin",
+            r"php\volt-composer",
+            r"php\8.4.28\volt-composer",
+        ] {
             assert!(managed_path(root, &root.join(folder)));
         }
-        for folder in [r"php\custom\volt-composer", r"mysql\8.4.13\volt-composer"] {
+        for folder in [
+            r"composer\2.11.3",
+            r"composer\2.11.3\bin",
+            r"php\custom\volt-composer",
+            r"mysql\8.4.13\volt-composer",
+        ] {
             assert!(!managed_path(root, &root.join(folder)));
         }
     }
@@ -294,8 +315,18 @@ mod tests {
             std::fs::write(dir.join("mysql.exe"), "test").unwrap();
             std::fs::write(dir.join("mysqld.exe"), "test").unwrap();
             let mut selection = Selection::from([(runtime, "8.4.13".into())]);
+            let legacy = root.join(r"php\8.4.28\volt-composer");
             assert!(
-                sync_keys(root, Some(true), true, &selection, &settings, &environment).unwrap()
+                sync_keys(
+                    root,
+                    Some(true),
+                    true,
+                    &selection,
+                    Some(&legacy),
+                    &settings,
+                    &environment
+                )
+                .unwrap()
             );
             assert_eq!(
                 raw_path(&environment).unwrap().unwrap().vtype,
@@ -303,23 +334,41 @@ mod tests {
             );
             assert_eq!(
                 read::<Vec<String>>(&settings, OWNED).unwrap().unwrap(),
-                [dir.display().to_string()]
+                [dir.display().to_string(), legacy.display().to_string()]
             );
             let other = runtime.binaries_dir(&runtime.folder(root, "8.4.6").unwrap());
             std::fs::create_dir_all(&other).unwrap();
             std::fs::write(other.join("mysql.exe"), "test").unwrap();
             std::fs::write(other.join("mysqld.exe"), "test").unwrap();
             selection.insert(runtime, "8.4.6".into());
-            assert!(sync_keys(root, None, true, &selection, &settings, &environment).unwrap());
+            let launcher = root.join(r"composer\bin");
+            assert!(
+                sync_keys(
+                    root,
+                    None,
+                    true,
+                    &selection,
+                    Some(&launcher),
+                    &settings,
+                    &environment
+                )
+                .unwrap()
+            );
             assert!(
                 !read::<String>(&environment, "Path")
                     .unwrap()
                     .unwrap()
                     .contains(&dir.display().to_string())
             );
+            assert!(
+                !read::<String>(&environment, "Path")
+                    .unwrap()
+                    .unwrap()
+                    .contains(&legacy.display().to_string())
+            );
             assert_eq!(
                 read::<Vec<String>>(&settings, OWNED).unwrap().unwrap(),
-                [other.display().to_string()]
+                [other.display().to_string(), launcher.display().to_string()]
             );
             assert!(
                 sync_keys(
@@ -327,6 +376,7 @@ mod tests {
                     Some(false),
                     false,
                     &selection,
+                    Some(&launcher),
                     &settings,
                     &environment
                 )

@@ -21,6 +21,7 @@ C:\Volt\
   runtimes\php\8.4.28\
   runtimes\apache\2.4.71\
   runtimes\mysql\8.4.13\
+  runtimes\composer\2.11.3\
   data\mysql-versions\8.4.13\
   config\
 ```
@@ -31,7 +32,7 @@ Maintainers: see the [release guide](docs/RELEASING.md) for versioning and GitHu
 
 ## Set up the environment
 
-Open **Environment** in Volt and expand **Install / import** for PHP, Apache, or MySQL. Select a version and click **Download ZIP**, click **Import ZIP…** to select an x64 distribution you already downloaded, or click **Import folder…** to select the extracted folder containing the runtime files. Volt unpacks ZIPs automatically and runs the imported binary to detect its version, so only import distributions you trust. MySQL imports don’t install the existing `data` folder or `my.ini`/`my.cnf` files. Volt’s built-in downloads use pinned SHA-256 checksums, and Volt won’t overwrite a nonempty version folder. Older releases are provided for local compatibility testing.
+Open **Environment** in Volt and expand **Install / import** for PHP, Apache, or MySQL. Select a version and click **Download ZIP**, click **Import ZIP…** to select an x64 distribution you already downloaded, or click **Import folder…** to select the extracted folder containing the runtime files. Volt unpacks ZIPs automatically and runs the imported binary to detect its version, so only import distributions you trust. MySQL imports don’t install the existing `data` folder or `my.ini`/`my.cnf` files. The version dropdown shows each ZIP’s download size. **Environment** shows how much has downloaded and lets you cancel an active transfer. Canceling discards the partial download without installing it. Volt verifies built-in downloads against pinned SHA-256 checksums before installing. Volt won’t overwrite a nonempty version folder. Older releases are provided for local compatibility testing.
 
 To install manually, click **Open runtimes**, extract into a folder named for the exact binary version, then click **Rescan**:
 
@@ -43,13 +44,15 @@ To install manually, click **Open runtimes**, extract into a folder named for th
 
 Install the [Microsoft Visual C++ x64 Redistributable](https://aka.ms/vc14/vc_redist.x64.exe) if required by your binaries. The ZIP installer validates downloaded and imported executables before putting them in place. Rescan checks the folder layout of files you add manually. Service toggles use the chosen active versions. To reuse a distribution from Laragon, use **Import folder…**. Stop Apache before changing PHP or Apache versions, and stop MySQL before changing its version. Existing flat runtime folders appear as **Existing install (unversioned)** and remain in place.
 
-Turn on **Add active versions to user PATH** to expose `php`, `composer`, `httpd`, `mysql`, and the other bundled CLI tools. Volt switches its PATH entries to match the active versions without changing unrelated entries or the system PATH. Turning it off removes only entries Volt added. Reopen your terminal (and its parent app if needed), then try `where.exe php`, `where.exe httpd`, and `where.exe mysql`. Earlier PATH entries can still take precedence. Use Volt to start the services; commands run directly in your terminal do not use Volt’s generated service configuration.
+Turn on **User PATH** next to **Open runtimes** to expose `php`, `composer`, `httpd`, `mysql`, and the other bundled CLI tools. Volt switches its PATH entries to match the active versions without changing unrelated entries or the system PATH. Turning it off removes only entries Volt added. Reopen your terminal (and its parent app if needed), then try `where.exe php`, `where.exe httpd`, and `where.exe mysql`. Earlier PATH entries can still take precedence. Use Volt to start the services; commands run directly in your terminal do not use Volt’s generated service configuration.
 
 ### Use Composer with PHP
 
-Volt downloads a pinned, SHA-256-verified Composer 2 automatically when you download or import PHP. PHP imports need internet access for this step; Volt stages a fresh Composer bundle rather than copying an existing `volt-composer` directory. For PHP already on disk (including versions you add manually), select it and click **Environment → PHP → Install / import → Install Composer for active PHP**.
+Open **Environment → Composer → Install / import** to download a pinned, SHA-256-verified release or import a `composer.phar` for another stable Composer 2 release. Importing requires an active PHP version because Volt runs the PHAR to check its version. Only import a PHAR you trust. Use **Active version** on the Composer card to switch between installed versions without stopping a service. Use Volt instead of `composer self-update` to keep the version label in sync with the installed PHAR. PHP downloads and imports no longer install Composer.
 
-With user PATH management enabled, open a new terminal and run `composer --version`. Run Composer commands from your project folder. Without PATH management, run `volt-composer\composer.bat` by its full path inside the selected PHP install. The launcher uses that install’s `php.exe` and honors its `php.ini` if present; make sure OpenSSL is enabled in a custom `php.ini` so Composer can download over HTTPS. Volt doesn’t run `composer install` for your projects.
+With **User PATH** enabled, open a new terminal and run `composer --version`. Without PATH management, run the **Launcher** path shown on the Composer card (normally `C:\Volt\runtimes\composer\bin\composer.bat`). Run Composer commands from your project folder. The launcher uses Volt’s active `php.exe` and honors an existing `php-cli.ini` or `php.ini`; enable OpenSSL in custom PHP configurations so Composer can download over HTTPS. Volt doesn’t run `composer install` for your projects.
+
+If the active PHP already has a Volt-bundled `volt-composer` folder, Volt leaves it in place and uses it until a standalone Composer version is selected.
 
 ## Run the PHP demo
 
@@ -64,7 +67,15 @@ Volt generates a temporary Apache config, binds only to loopback, and does not c
 3. Turn on **Apache + PHP**, then click **Open** next to a project. For example, `blog` opens at `http://blog.test:8080`. All projects run together on the same Apache and PHP instance.
 4. To remove a project, stop Apache, remove it from the list, then sync again to remove its Volt-managed hosts entry. Removing a project does not delete any of its files. Hosts entries persist across app restarts.
 
-Volt serves PHP and static files and routes missing paths to a web root’s `index.php` when present. It enables `pdo_mysql` when the PHP distribution includes `ext/php_pdo_mysql.dll`. It doesn’t read `.htaccess`, install project dependencies, or set up project databases automatically. Only register code you trust: it runs with your Windows user permissions.
+Volt serves PHP and static files and routes missing paths to a web root’s `index.php` when present. It doesn’t read `.htaccess`, install project dependencies, or set up project databases automatically. Only register code you trust: it runs with your Windows user permissions.
+
+### Run Laravel locally
+
+With a current PHP 8.3+ build, Volt enables the bundled Laravel extensions for Apache, including the MySQL and SQLite PDO drivers. New PHP downloads and imports also get these defaults for command-line PHP if no `php.ini` or `php-cli.ini` exists. For an older or manually installed PHP build, select it and use **Environment → PHP → Install / import → Set up PHP CLI**. Volt leaves existing CLI config files alone. If you use a custom file, use `php --ini` to find it and enable the required extensions there (`curl`, `fileinfo`, `mbstring`, `openssl`, and the PDO driver for your database; `zip` is useful for Composer).
+
+1. Enable **User PATH** and open a new terminal. For a fresh Laravel 13 app, run `composer create-project laravel/laravel my-app "^13.0"`. For an existing app, run `composer install` and follow its `.env` and database setup instructions.
+2. With Apache stopped, add the app’s folder to Volt with web root `public`. Sync `.test` domains, start **Apache + PHP**, and open the project. For a slug of `my-app`, use `APP_URL=http://my-app.test:8080` in `.env`.
+3. A fresh Laravel app can use SQLite without starting MySQL. To use Volt’s MySQL instead, configure `DB_CONNECTION=mysql`, `DB_HOST=127.0.0.1`, `DB_PORT=3307`, and a database and account you created for the app. Run `php artisan migrate` if the app needs it. If the project uses Vite, install its frontend dependencies and run its build or dev script separately.
 
 ## Run MySQL 8.4
 
@@ -100,6 +111,8 @@ Copy `examples/mysql-counter/db.local.example.php` to `examples/mysql-counter/db
 
 For a browser-only UI preview, use `npm run dev`. To type-check and build the frontend, run `npm run build`.
 
-To test the actual pinned downloads, run `cargo test --manifest-path src-tauri/Cargo.toml downloads_and_validates_pinned_stack -- --ignored`. To test just the PHP download and Composer launcher, run `cargo test --manifest-path src-tauri/Cargo.toml downloads_php_with_composer_and_runs_it -- --ignored`. These tests use temporary folders and don’t change your PATH.
+To smoke-test a fresh Laravel 13 app with SQLite, free loopback port 8080 and run `cargo test --locked --manifest-path src-tauri/Cargo.toml serves_fresh_laravel_with_sqlite -- --ignored`. It downloads the pinned runtimes and Laravel dependencies into a temporary folder and doesn’t change your hosts file or PATH. Set `VOLT_TEST_COMPOSER_CACHE` to a test cache folder to reuse Composer downloads across runs.
+
+To test the actual pinned downloads, run `cargo test --manifest-path src-tauri/Cargo.toml downloads_and_validates_pinned_stack -- --ignored`. To test installing, importing, and switching Composer with PHP, run `cargo test --manifest-path src-tauri/Cargo.toml installs_imports_and_switches_composer -- --ignored`. These tests use temporary folders and don’t change your PATH.
 
 To run the PHP/MySQL smoke test, set `VOLT_TEST_MYSQL`, `VOLT_TEST_APACHE`, and `VOLT_TEST_PHP` to the respective binary folders, free ports 3307 and 8080, then run `cargo test --manifest-path src-tauri/Cargo.toml php_counter_survives_mysql_restart -- --ignored`. The test creates and removes its own data directory.

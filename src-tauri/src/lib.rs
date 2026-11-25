@@ -9,6 +9,8 @@ mod local;
 #[cfg(windows)]
 mod mysql;
 #[cfg(windows)]
+mod php_config;
+#[cfg(windows)]
 mod projects;
 #[cfg(windows)]
 mod runtime;
@@ -21,9 +23,9 @@ mod desktop {
         apache::{Apache, Status},
         hosts,
         layout::Layout,
-        mysql,
+        mysql, php_config,
         projects::{self, Project},
-        runtime::{self, LEGACY, Runtime, Selection},
+        runtime::{self, Downloads, InstallError, InstallProgress, LEGACY, Runtime, Selection},
         user_path,
     };
     use std::{
@@ -31,7 +33,7 @@ mod desktop {
         path::{Path, PathBuf},
         sync::Mutex,
     };
-    use tauri::{AppHandle, Manager, RunEvent, WebviewWindowBuilder};
+    use tauri::{AppHandle, Manager, RunEvent, WebviewWindowBuilder, ipc::Channel};
 
     async fn apache_task<T, F>(app: AppHandle, task: F) -> Result<T, String>
     where
@@ -169,6 +171,8 @@ mod desktop {
         runtimes: Vec<runtime::RuntimeStatus>,
         path_enabled: bool,
         path_error: Option<String>,
+        composer_launcher: Option<PathBuf>,
+        composer_error: Option<String>,
     }
 
     #[derive(Default)]
@@ -176,18 +180,25 @@ mod desktop {
 
     fn environment_info(root: &Path, choice: Option<bool>) -> Result<EnvironmentStatus, String> {
         let selection = runtime::load_selection(root)?;
-        let (path_enabled, path_error) = match user_path::sync(root, choice, &selection) {
-            Ok(enabled) => (enabled, None),
-            Err(error) => (
-                user_path::enabled(root).unwrap_or(false),
-                Some(format!("Could not update the Windows user PATH: {error}")),
-            ),
+        let (composer, composer_error) = match runtime::sync_composer_launcher(root, &selection) {
+            Ok(folder) => (folder, None),
+            Err(error) => (None, Some(error)),
         };
+        let (path_enabled, path_error) =
+            match user_path::sync(root, choice, &selection, composer.as_deref()) {
+                Ok(enabled) => (enabled, None),
+                Err(error) => (
+                    user_path::enabled(root).unwrap_or(false),
+                    Some(format!("Could not update the Windows user PATH: {error}")),
+                ),
+            };
         Ok(EnvironmentStatus {
             root: root.to_path_buf(),
             runtimes: runtime::status(root, &selection),
             path_enabled,
             path_error,
+            composer_launcher: composer.map(|folder| folder.join(runtime::LAUNCHER)),
+            composer_error,
         })
     }
 
@@ -209,7 +220,8 @@ mod desktop {
     }
 
     fn verify_folder_version(id: Runtime, version: &str, folder: &Path) -> Result<(), String> {
-        if version != LEGACY {
+        // Composer downloads are verified by checksum and imports by PHP at install time.
+        if id != Runtime::Composer && version != LEGACY {
             let detected = id.detect_version(folder)?;
             if detected != version {
                 return Err(format!(
@@ -249,25 +261,46 @@ mod desktop {
         component: Runtime,
         version: Option<String>,
         source: Option<String>,
-    ) -> Result<EnvironmentStatus, String> {
-        environment_task(app, move |_, root| {
+        on_progress: Channel<InstallProgress>,
+    ) -> Result<Option<EnvironmentStatus>, String> {
+        environment_task(app, move |app, root| {
             runtime::load_selection(root)?;
-            runtime::install(root, component, version, source)?;
+            let downloads = app.state::<Downloads>();
+            let result = runtime::install(root, component, version, source, &downloads, |update| {
+                let _ = on_progress.send(update);
+            });
+            install_status(root, result)
+        })
+        .await
+    }
+
+    fn install_status(
+        root: &Path,
+        result: Result<impl Sized, InstallError>,
+    ) -> Result<Option<EnvironmentStatus>, String> {
+        match result {
+            Ok(_) => environment_info(root, None).map(Some),
+            Err(InstallError::Cancelled) => Ok(None),
+            Err(InstallError::Failed(error)) => Err(error),
+        }
+    }
+
+    #[tauri::command]
+    async fn configure_php_cli(app: AppHandle) -> Result<EnvironmentStatus, String> {
+        environment_task(app, |_, root| {
+            let selection = runtime::load_selection(root)?;
+            let php = runtime::active_folder(root, Runtime::Php, &selection)
+                .ok_or("Select an installed PHP version first.")?;
+            php_config::create_cli_ini(&php)
+                .map_err(|error| format!("Could not create PHP CLI configuration: {error}"))?;
             environment_info(root, None)
         })
         .await
     }
 
     #[tauri::command]
-    async fn install_php_composer(app: AppHandle) -> Result<EnvironmentStatus, String> {
-        environment_task(app, |_, root| {
-            let selection = runtime::load_selection(root)?;
-            let php = runtime::active_folder(root, Runtime::Php, &selection)
-                .ok_or("Select an installed PHP version first.")?;
-            runtime::install_composer(&php)?;
-            environment_info(root, None)
-        })
-        .await
+    fn cancel_download(app: AppHandle, id: u32) -> bool {
+        app.state::<Downloads>().cancel(id)
     }
 
     #[tauri::command]
@@ -283,7 +316,8 @@ mod desktop {
                     .lock()
                     .map_err(|_| "MySQL controller is unavailable.")?
                     .is_running(),
-                _ => app
+                Runtime::Composer => false,
+                Runtime::Apache | Runtime::Php => app
                     .state::<Mutex<Apache>>()
                     .lock()
                     .map_err(|_| "Apache controller is unavailable.")?
@@ -330,6 +364,7 @@ mod desktop {
             .plugin(tauri_plugin_dialog::init())
             .manage(layout)
             .manage(EnvironmentLock::default())
+            .manage(Downloads::default())
             .setup(|app| {
                 let directory = app.state::<Layout>().webview_settings();
                 std::fs::create_dir_all(&directory)?;
@@ -353,7 +388,8 @@ mod desktop {
                 mysql_status,
                 environment_status,
                 install_runtime,
-                install_php_composer,
+                configure_php_cli,
+                cancel_download,
                 select_runtime,
                 set_environment_path,
                 open_runtime_folder
