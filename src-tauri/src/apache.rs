@@ -165,10 +165,11 @@ impl Run {
                 ));
             }
         }
-        for file in [php.join("php8ts.dll"), php.join("php8apache2_4.dll")] {
+        let (php_ts, php_apache, php_module) = php_dlls(&php)?;
+        for file in [php.join(php_ts), php.join(php_apache)] {
             if !file.is_file() {
                 return Err(format!(
-                    "Missing {}. Use a Thread Safe PHP 8 build that matches Apache’s architecture.",
+                    "Missing {}. Use a Thread Safe PHP 7 or 8 build that matches Apache’s architecture.",
                     file.display()
                 ));
             }
@@ -187,8 +188,10 @@ impl Run {
             "volt-php-{}",
             dir.path().file_name().unwrap().to_string_lossy()
         );
-        let config = prepare_workspace(&dir, &apache, &php, &marker, &sites)
-            .map_err(|error| format!("Could not prepare Apache's configuration: {error}"))?;
+        let config = prepare_workspace(
+            &dir, &apache, &php, php_ts, php_apache, php_module, &marker, &sites,
+        )
+        .map_err(|error| format!("Could not prepare Apache's configuration: {error}"))?;
         let path = env::var_os("PATH").unwrap_or_default();
         let path = env::join_paths(std::iter::once(php).chain(env::split_paths(&path)))
             .map_err(|error| format!("Could not add PHP to Apache's PATH: {error}"))?;
@@ -267,10 +270,43 @@ fn config_path(path: &Path) -> io::Result<String> {
     Ok(path)
 }
 
+fn php_dlls(php: &Path) -> Result<(&'static str, &'static str, &'static str), String> {
+    // php.exe is the cheapest reliable source for the major version.
+    // DLL names already disambiguate, but asking the binary is definitive
+    // (and also surfaces a mismatched NTS binary with a clear error).
+    let (ts, apache_dll) = crate::runtime::Runtime::Php.php_dlls_in(php).ok_or_else(|| {
+        format!(
+            "Missing php7ts.dll/php7apache2_4.dll or php8ts.dll/php8apache2_4.dll in {}. Use a Thread Safe PHP 7 or 8 build.",
+            php.display()
+        )
+    })?;
+    let out = std::process::Command::new(php.join("php.exe"))
+        .arg("-r")
+        .arg("echo PHP_MAJOR_VERSION;")
+        .current_dir(php)
+        .creation_flags(crate::local::CREATE_NO_WINDOW)
+        .output()
+        .map_err(|error| format!("Could not run {}: {error}", php.join("php.exe").display()))?;
+    let major: u16 = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .map_err(|_| {
+            format!(
+                "Could not determine the PHP major version from {}",
+                php.display()
+            )
+        })?;
+    let module_name = crate::runtime::Runtime::php_module_name_for_major(major);
+    Ok((ts, apache_dll, module_name))
+}
+
 fn prepare_workspace(
     dir: &TempDir,
     apache: &Path,
     php: &Path,
+    php_ts: &str,
+    php_apache: &str,
+    php_module: &str,
     marker: &str,
     sites: &[Site],
 ) -> io::Result<PathBuf> {
@@ -308,8 +344,8 @@ LoadModule authz_core_module modules/mod_authz_core.so
 LoadModule dir_module modules/mod_dir.so
 LoadModule mime_module modules/mod_mime.so
 TypesConfig conf/mime.types
-LoadFile "{php}/php8ts.dll"
-LoadModule php_module "{php}/php8apache2_4.dll"
+LoadFile "{php}/{php_ts}"
+LoadModule {php_module} "{php}/{php_apache}"
 PHPIniDir "{root}"
 DocumentRoot "{root}/www"
 <Directory "/">
@@ -432,6 +468,9 @@ mod tests {
             &dir,
             Path::new(r"C:\Apache 2.4"),
             Path::new(r"C:\Edho's PHP"),
+            "php8ts.dll",
+            "php8apache2_4.dll",
+            "php_module",
             marker,
             &[Site {
                 host: "blog.test".into(),
@@ -448,5 +487,26 @@ mod tests {
         let demo = fs::read_to_string(dir.path().join("www/index.php")).unwrap();
         assert!(demo.contains("<?= PHP_VERSION ?>"));
         assert!(!demo.contains(marker));
+    }
+
+    #[test]
+    fn php7_uses_php7_module_name() {
+        // PHP 7's SAPI exports `php7_module`; PHP 8 renamed it to
+        // `php_module`. Volt must generate the matching name.
+        let dir = tempfile::tempdir().unwrap();
+        let config = prepare_workspace(
+            &dir,
+            Path::new(r"C:\Apache 2.4"),
+            Path::new(r"C:\PHP7"),
+            "php7ts.dll",
+            "php7apache2_4.dll",
+            "php7_module",
+            "volt-php-test",
+            &[],
+        )
+        .unwrap();
+        let config = fs::read_to_string(config).unwrap();
+        assert!(config.contains("LoadModule php7_module \"C:/PHP7/php7apache2_4.dll\""));
+        assert!(config.contains("LoadFile \"C:/PHP7/php7ts.dll\""));
     }
 }

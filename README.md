@@ -36,13 +36,14 @@ Maintainers: see the [release guide](docs/RELEASING.md) for versioning and GitHu
 
 Open **Environment** in Volt and expand **Install / import** for PHP, Apache, or MySQL. Select a version and click **Download ZIP**, click **Import ZIP…** to select an x64 distribution you already downloaded, or click **Import folder…** to select the extracted folder containing the runtime files. Volt unpacks ZIPs automatically and runs the imported binary to detect its version, so only import distributions you trust. MySQL imports don’t install the existing `data` folder or `my.ini`/`my.cnf` files. The version dropdown shows each ZIP’s download size. **Environment** shows how much has downloaded and lets you cancel an active transfer. Canceling discards the partial download without installing it. Volt verifies built-in downloads against pinned SHA-256 checksums before installing. Volt won’t overwrite a nonempty version folder. Older releases are provided for local compatibility testing.
 
-To install manually, click **Open runtimes**, extract into a folder named for the exact binary version, then click **Rescan**:
+To install manually, click **Open runtimes**, extract into any subfolder under `runtimes\<component>\` (the name doesn't have to match the version), then click **Rescan** — Volt runs the binary and shows its detected version:
 
 | Runtime folder under `C:\Volt\runtimes` (default) | Expected layout |
 | --- | --- |
-| `php\<version>` | `php.exe`, `php8apache2_4.dll`, and `ext\php_pdo_mysql.dll` (PHP 8 Thread Safe) |
-| `apache\<version>` | `bin\httpd.exe`, `conf\mime.types`, and `modules` (Apache 2.4) |
-| `mysql\<version>` | `bin\mysqld.exe` and `bin\mysql.exe` (MySQL 8.4) |
+| `php\<any-name>` | `php.exe`, `php7ts.dll`/`php7apache2_4.dll` (PHP 7 TS) or `php8ts.dll`/`php8apache2_4.dll` (PHP 8 TS), and `ext\php_pdo_mysql.dll` |
+| `apache\<any-name>` | `bin\httpd.exe`, `conf\mime.types`, and `modules` (Apache 2.4) |
+| `mysql\<any-name>` | `bin\mysqld.exe` and `bin\mysql.exe` (MySQL 5.7/8.0/8.4, MariaDB 10.x) |
+| `composer\<any-name>` | `composer.phar` |
 
 Install the [Microsoft Visual C++ x64 Redistributable](https://aka.ms/vc14/vc_redist.x64.exe) if required by your binaries. The ZIP installer validates downloaded and imported executables before putting them in place. Rescan checks the folder layout of files you add manually. Service toggles use the chosen active versions. To reuse a distribution from Laragon, use **Import folder…**. Stop Apache before changing PHP or Apache versions, and stop MySQL before changing its version. Existing flat runtime folders appear as **Existing install (unversioned)** and remain in place.
 
@@ -58,7 +59,7 @@ If the active PHP already has a Volt-bundled `volt-composer` folder, Volt leaves
 
 ## Run the PHP demo
 
-Select an installed Apache 2.4 and Thread Safe PHP 8 version in **Environment**, then turn on **Apache + PHP**. PHP runs inside Apache and has no separate switch. Once ready, click **Open demo** to view the PHP version at `http://127.0.0.1:8080/`. Turn off Apache to take the demo offline. Closing Volt normally also stops its Apache process. If another app is already using port 8080, free the port before starting Volt.
+Select an installed Apache 2.4 and Thread Safe PHP 7 or 8 version in **Environment**, then turn on **Apache + PHP**. PHP runs inside Apache and has no separate switch. Once ready, click **Open demo** to view the PHP version at `http://127.0.0.1:8080/`. Turn off Apache to take the demo offline. Closing Volt normally also stops its Apache process. If another app is already using port 8080, free the port before starting Volt.
 
 Volt generates a temporary Apache config, binds only to loopback, and does not change your existing Apache or PHP setup or register a Windows service. Startup errors and available Apache logs appear in the app.
 
@@ -79,9 +80,9 @@ With a current PHP 8.3+ build, Volt enables the bundled Laravel extensions for A
 2. With Apache stopped, add the app’s folder to Volt with web root `public`. Sync `.test` domains, start **Apache + PHP**, and open the project. For a slug of `my-app`, use `APP_URL=http://my-app.test:8080` in `.env`.
 3. A fresh Laravel app can use SQLite without starting MySQL. To use Volt’s MySQL instead, configure `DB_CONNECTION=mysql`, `DB_HOST=127.0.0.1`, `DB_PORT=3307`, and a database and account you created for the app. Run `php artisan migrate` if the app needs it. If the project uses Vite, install its frontend dependencies and run its build or dev script separately.
 
-## Run MySQL 8.4
+## Run MySQL
 
-1. Select an installed MySQL 8.4 version and turn on **MySQL server**. The server listens only at `127.0.0.1:3307`. Each exact version has its own data directory under `C:\Volt\data\mysql-versions\<version>`. The existing unversioned MySQL install still uses `C:\Volt\data\mysql`. A different data directory starts with its own databases and accounts; switching back restores the previous version’s data. Volt doesn’t move or upgrade databases between versions, or use Laragon’s data or option files.
+1. Select an installed MySQL (5.7, 8.0, 8.4) or MariaDB 10.x version and turn on **MySQL server**. The server listens only at `127.0.0.1:3307`. Each exact version has its own data directory under `C:\Volt\data\mysql-versions\<version>`. The existing unversioned MySQL install still uses `C:\Volt\data\mysql`. A different data directory starts with its own databases and accounts; switching back restores the previous version’s data. Volt doesn’t move or upgrade databases between versions, or use Laragon’s data or option files.
 2. On the first start of a data directory, expand **Temporary root password**. Copy it before closing Volt. The password is shown only after initialization; Volt doesn’t save it. MySQL requires it to be changed before the first administrative session can run other statements.
 3. In PowerShell, run the bundled MySQL client (replace the folder path). Enter the temporary password at the prompt, not as a command-line argument:
 

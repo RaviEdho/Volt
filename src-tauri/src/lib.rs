@@ -26,7 +26,7 @@ mod desktop {
         layout::Layout,
         mysql, php_config,
         projects::{self, Project},
-        runtime::{self, Downloads, InstallError, InstallProgress, LEGACY, Runtime, Selection},
+        runtime::{self, Downloads, InstallError, InstallProgress, Runtime, Selection},
         user_path,
     };
     use std::{
@@ -56,8 +56,8 @@ mod desktop {
     async fn start_apache(app: AppHandle, projects: Vec<Project>) -> Result<Status, String> {
         environment_task(app, move |app, root| {
             let selection = runtime::load_selection(root)?;
-            let (apache_dir, _) = resolve_runtime(root, Runtime::Apache, &selection)?;
-            let (php_dir, _) = resolve_runtime(root, Runtime::Php, &selection)?;
+            let apache_dir = resolve_runtime(root, Runtime::Apache, &selection)?;
+            let php_dir = resolve_runtime(root, Runtime::Php, &selection)?;
             let state = app.state::<Mutex<Apache>>();
             let mut apache = state
                 .lock()
@@ -128,7 +128,8 @@ mod desktop {
         let root = layout.runtimes();
         let storage = runtime::read_selection(&root).unwrap_or_default();
         let version = runtime::active_version(&root, Runtime::Mysql, &storage);
-        let storage = layout.mysql_data(version.as_deref());
+        let data = layout.mysql_data(version.as_deref());
+        let storage = data;
         tauri::async_runtime::spawn_blocking(move || {
             let state = app.state::<Mutex<mysql::MySql>>();
             let mut mysql = state
@@ -144,8 +145,9 @@ mod desktop {
     async fn start_mysql(app: AppHandle) -> Result<mysql::Started, String> {
         environment_task(app, move |app, root| {
             let selection = runtime::load_selection(root)?;
-            let (folder, version) = resolve_runtime(root, Runtime::Mysql, &selection)?;
-            let data = app.state::<Layout>().mysql_data(Some(&version));
+            let folder = resolve_runtime(root, Runtime::Mysql, &selection)?;
+            let active_version = runtime::active_version(root, Runtime::Mysql, &selection);
+            let data = app.state::<Layout>().mysql_data(active_version.as_deref());
             let state = app.state::<Mutex<mysql::MySql>>();
             let mut mysql = state
                 .lock()
@@ -203,35 +205,18 @@ mod desktop {
         })
     }
 
-    fn resolve_runtime(
-        root: &Path,
-        id: Runtime,
-        selection: &Selection,
-    ) -> Result<(String, String), String> {
-        let version = runtime::active_version(root, id, selection)
-            .ok_or_else(|| format!("Install {} and select an active version first.", id.name()))?;
-        let folder = id.installed_folder(root, &version).ok_or_else(|| {
+    fn resolve_runtime(root: &Path, id: Runtime, selection: &Selection) -> Result<String, String> {
+        let id_str = runtime::active_id(root, id, selection)
+            .ok_or_else(|| format!("Install {} and select a version first.", id.name()))?;
+        let folder = id.installed_folder(root, &id_str).ok_or_else(|| {
             format!(
-                "The active {} version is missing. Choose an installed version.",
+                "The active {} install is missing. Choose an installed version.",
                 id.name()
             )
         })?;
-        verify_folder_version(id, &version, &folder)?;
-        Ok((folder.display().to_string(), version))
-    }
-
-    fn verify_folder_version(id: Runtime, version: &str, folder: &Path) -> Result<(), String> {
-        // Composer downloads are verified by checksum and imports by PHP at install time.
-        if id != Runtime::Composer && version != LEGACY {
-            let detected = id.detect_version(folder)?;
-            if detected != version {
-                return Err(format!(
-                    "The {} folder is named {version}, but the binary reports {detected}.",
-                    id.name()
-                ));
-            }
-        }
-        Ok(())
+        // Variant name is derived from the detected version at scan time;
+        // folder names are arbitrary, so no mismatch is possible here.
+        Ok(folder.display().to_string())
     }
 
     async fn environment_task<T: Send + 'static>(
@@ -327,10 +312,12 @@ mod desktop {
             if running {
                 return Err("Stop the affected service before switching versions.".into());
             }
-            let folder = component
-                .installed_folder(root, &version)
-                .ok_or("Choose an installed version.")?;
-            verify_folder_version(component, &version, &folder)?;
+            // `version` is the folder id; the detected version label is
+            // shown separately. Validate it exists as an installed entry.
+            let entries = runtime::installed_entries(root, component);
+            if !entries.iter().any(|e| e.id == version) {
+                return Err("Choose an installed version.".into());
+            }
             let mut selection = runtime::load_selection(root)?;
             selection.insert(component, version);
             runtime::save_selection(root, &selection)?;

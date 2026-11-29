@@ -195,17 +195,57 @@ fn verify_version(executable: &Path) -> Result<(), String> {
         .output()
         .map_err(|error| format!("Could not run MySQL: {error}"))?;
     let text = String::from_utf8_lossy(&version.stdout);
-    // Use the version field, not a substring of the executable's filename.
-    if !version.status.success()
-        || !text
-            .split_once(" Ver ")
-            .is_some_and(|(_, version)| version.starts_with("8.4.") && !version.contains("MariaDB"))
-    {
+    if !version.status.success() {
         return Err(
-            "Volt supports MySQL 8.4 in this preview. Select a MySQL 8.4 installation.".into(),
+            "Volt could not verify the selected MySQL/MariaDB version. Check the Visual C++ runtime.".into(),
         );
     }
-    Ok(())
+    // Accept MySQL 5.7 / 8.0 / 8.4 and MariaDB (10.x). MariaDB may report
+    // nothing on mysqld --version; verify via the client if needed.
+    if is_supported(&text) {
+        return Ok(());
+    }
+    if let Some(client) = executable.parent().map(|p| p.join("mysql.exe")) {
+        if client.is_file() {
+            if let Ok(out) = std::process::Command::new(&client)
+                .args(["--no-defaults", "--version"])
+                .output()
+            {
+                let client_text = String::from_utf8_lossy(&out.stdout);
+                if out.status.success() && is_supported(&client_text) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Err(
+        "Volt supports MySQL 5.7, 8.0, 8.4 and MariaDB 10.x. Select a supported installation."
+            .into(),
+    )
+}
+
+fn is_supported(text: &str) -> bool {
+    // mysqld Ver 8.4.13 for Win64 ...  or  mysql Ver 15.1 Distrib 10.11.8-MariaDB
+    if let Some(pos) = text.find("Distrib ") {
+        let rest = &text[pos + 8..];
+        let version = rest
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .split('-')
+            .next()
+            .unwrap_or("");
+        if let Some((a, _)) = version.split_once('.') {
+            return a == "10";
+        }
+    }
+    if let Some((_, rest)) = text.split_once(" Ver ") {
+        let version = rest.split_whitespace().next().unwrap_or("");
+        let version = version.trim_end_matches(['-', ',']);
+        let version = version.split('-').next().unwrap_or(version);
+        return matches!(version, v if v.starts_with("5.7.") || v.starts_with("8.0.") || v.starts_with("8.4.") || v.starts_with("10."));
+    }
+    false
 }
 
 fn initialize_if_needed(
@@ -220,7 +260,7 @@ fn initialize_if_needed(
                 .map_err(|error| format!("Invalid MySQL data folder: {error}"))?;
             if !data.join("mysql.ibd").is_file() {
                 return Err(format!(
-                    "{} exists but isn’t an initialized MySQL 8.4 data folder. Volt won’t replace it.",
+                    "{} exists but isn’t an initialized MySQL data folder. Volt won’t replace it.",
                     data.display()
                 ));
             }
@@ -278,23 +318,49 @@ impl Run {
         let log = fs::File::create(workspace.path().join("mysql.log"))
             .map_err(|error| format!("Could not open MySQL’s startup log: {error}"))?;
         let stderr = log.try_clone().map_err(|error| error.to_string())?;
+        // Read the version once for MariaDB legacy-window detection.
+        let version_text = match std::process::Command::new(executable)
+            .args(["--no-defaults", "--version"])
+            .output()
+        {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
+            Err(_) => String::new(),
+        };
+        let is_57 = version_text.contains("5.7.");
+        let mut args = vec![
+            option("--basedir=", base),
+            option("--datadir=", data),
+            "--console".into(),
+            "--bind-address=127.0.0.1".into(),
+            "--port=3307".into(),
+        ];
+        if !is_57 {
+            args.extend([
+                "--skip-named-pipe".into(),
+                "--skip-shared-memory".into(),
+                "--skip-log-bin".into(),
+            ]);
+        }
+        if version_text.contains("8.0.")
+            || version_text.contains("8.4.")
+            || version_text.contains("MariaDB")
+        {
+            args.push("--mysqlx=OFF".into());
+        }
+        if version_text.contains("8.4.") {
+            args.extend([
+                "--persisted-globals-load=OFF".into(),
+                "--upgrade=NONE".into(),
+            ]);
+        }
+        if version_text.contains("8.0.") || version_text.contains("MariaDB") {
+            args.push("--skip-log-bin".into());
+        }
+        args.push("--lc-messages=en_US".into());
+        // --no-monitor is 8.4+; omit on older builds.
         let child = server(executable)
             .current_dir(base.join("bin"))
-            .arg(option("--basedir=", base))
-            .arg(option("--datadir=", data))
-            .args([
-                "--no-monitor",
-                "--console",
-                "--bind-address=127.0.0.1",
-                "--port=3307",
-                "--mysqlx=OFF",
-                "--skip-named-pipe",
-                "--skip-shared-memory",
-                "--skip-log-bin",
-                "--persisted-globals-load=OFF",
-                "--upgrade=NONE",
-                "--lc-messages=en_US",
-            ])
+            .args(&args)
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(stderr))
             .spawn()
@@ -333,12 +399,25 @@ impl Run {
             return Ok(());
         }
         // MySQL 8.4's Windows --no-monitor process listens on this per-PID event.
-        // Signal only the child whose process handle Volt owns; don't kill a service or require root credentials.
+        // Older builds (5.7 / 8.0 / MariaDB) don't: fall back to taskkill.
         let name = format!("MYSQLShutdown{}\0", self.child.id())
             .encode_utf16()
             .collect::<Vec<_>>();
         let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
         if event.is_null() {
+            // Older MySQL/MariaDB: graceful taskkill of the child we own.
+            let pid = self.child.id().to_string();
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid, "/T"])
+                .creation_flags(crate::local::CREATE_NO_WINDOW)
+                .output();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < deadline {
+                if self.child.try_wait()?.is_some() {
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
             let error = io::Error::last_os_error();
             return if self.child.try_wait()?.is_some() {
                 Ok(())

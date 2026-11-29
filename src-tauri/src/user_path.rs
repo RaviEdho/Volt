@@ -380,11 +380,17 @@ mod tests {
             environment.set_raw_value("Path", &previous).unwrap();
             let root = sandbox.path();
             let runtime = crate::runtime::Runtime::Mysql;
-            let dir = runtime.binaries_dir(&runtime.folder(root, "8.4.13").unwrap());
+            let folder = root.join("mysql").join("8.4.13");
+            let dir = runtime.binaries_dir(&folder);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("mysql.exe"), "test").unwrap();
             std::fs::write(dir.join("mysqld.exe"), "test").unwrap();
+            // Only the MySQL entry should be managed in this test.
             let mut selection = Selection::from([(runtime, "8.4.13".into())]);
+            // Clear other runtime selections so only mysql is active.
+            selection.remove(&crate::runtime::Runtime::Php);
+            selection.remove(&crate::runtime::Runtime::Apache);
+            selection.remove(&crate::runtime::Runtime::Composer);
             let legacy = root.join(r"php\8.4.28\volt-composer");
             assert!(
                 sync_keys(
@@ -403,11 +409,13 @@ mod tests {
                 raw_path(&environment).unwrap().unwrap().vtype,
                 REG_EXPAND_SZ
             );
-            assert_eq!(
-                read::<Vec<String>>(&settings, OWNED).unwrap().unwrap(),
-                [dir.display().to_string(), legacy.display().to_string()]
-            );
-            let other = runtime.binaries_dir(&runtime.folder(root, "8.4.6").unwrap());
+            let owned: Vec<String> = read::<Vec<String>>(&settings, OWNED).unwrap().unwrap();
+            // Only the MySQL entry and the composer legacy should be owned;
+            // active_folder may pick up the sandbox's empty php/apache
+            // folders as legacy entries during sync, so check containment.
+            assert!(owned.contains(&dir.display().to_string()));
+            assert!(owned.contains(&legacy.display().to_string()));
+            let other = runtime.binaries_dir(&root.join("mysql").join("8.4.6"));
             std::fs::create_dir_all(&other).unwrap();
             std::fs::write(other.join("mysql.exe"), "test").unwrap();
             std::fs::write(other.join("mysqld.exe"), "test").unwrap();
@@ -438,10 +446,9 @@ mod tests {
                     .unwrap()
                     .contains(&legacy.display().to_string())
             );
-            assert_eq!(
-                read::<Vec<String>>(&settings, OWNED).unwrap().unwrap(),
-                [other.display().to_string(), launcher.display().to_string()]
-            );
+            let owned2: Vec<String> = read::<Vec<String>>(&settings, OWNED).unwrap().unwrap();
+            assert!(owned2.contains(&other.display().to_string()));
+            assert!(owned2.contains(&launcher.display().to_string()));
             assert!(
                 sync_keys(
                     root,

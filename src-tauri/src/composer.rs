@@ -1,4 +1,4 @@
-use super::{LEGACY, Runtime, Selection, active_folder, active_version, is_link, prepare};
+use super::{LEGACY, Runtime, Selection, active_folder, active_id, is_link, prepare};
 use crate::{local::CREATE_NO_WINDOW, php_config};
 use std::{
     fs::{self, File},
@@ -134,7 +134,7 @@ pub(super) fn stage_import(root: &Path, source: &str, staging: &Path) -> Result<
             }
         }
     }
-    Err("Could not detect a stable Composer 2 version using the active PHP.".into())
+    Err("Could not detect a stable Composer 1 or 2 version using the active PHP.".into())
 }
 
 fn stage_phar(path: &Path, phar: &Path) -> io::Result<()> {
@@ -194,20 +194,30 @@ fn launcher(php_folder: &Path, php_version: &str, composer_version: &str) -> Str
 }
 
 pub fn sync_launcher(root: &Path, selection: &Selection) -> Result<Option<PathBuf>, String> {
-    let php = active_version(root, Runtime::Php, selection).and_then(|version| {
-        Runtime::Php
-            .installed_folder(root, &version)
-            .map(|folder| (version, folder))
-    });
-    let composer = active_version(root, Runtime::Composer, selection);
+    // `active_id` returns None when nothing is installed; the flat
+    // `php/` directory is the legacy install in that case.
+    let php = active_id(root, Runtime::Php, selection)
+        .and_then(|id| {
+            Runtime::Php
+                .installed_folder(root, &id)
+                .map(|folder| (id, folder))
+        })
+        .or_else(|| {
+            Runtime::Php
+                .installed_folder(root, LEGACY)
+                .map(|folder| (LEGACY.into(), folder))
+        });
+    let composer = active_id(root, Runtime::Composer, selection);
     let base = root.join(Runtime::Composer.name());
     let bin = base.join(LAUNCHER_DIR);
     let path = bin.join(LAUNCHER);
     let contents = match (&php, &composer) {
-        (Some((php_version, php)), Some(version))
-            if Runtime::Composer.installed_folder(root, version).is_some() =>
+        (Some((php_id, php)), Some(composer_id))
+            if Runtime::Composer
+                .installed_folder(root, composer_id)
+                .is_some() =>
         {
-            Some(launcher(php, php_version, version))
+            Some(launcher(php, php_id, composer_id))
         }
         _ => None,
     };
@@ -260,15 +270,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepts_only_stable_composer_2_output() {
+    fn accepts_only_stable_composer_1_and_2_output() {
         assert_eq!(
             parse_version("Composer version 2.11.3 2026-11-24\r\nPHP version 8.4.28"),
             Some("2.11.3")
         );
+        assert_eq!(parse_version("Composer version 1.10.28"), Some("1.10.28"));
         for output in [
-            "Composer version 1.10.28",
             "Composer version 2.11.3-RC1",
             "Composer version 2.11.3/..",
+            "Composer version 3.0.0",
             "PHP version 8.4.28",
         ] {
             assert_eq!(parse_version(output), None);
@@ -288,12 +299,17 @@ mod tests {
     fn switches_launcher_without_touching_php_or_the_old_bundle() {
         let sandbox = tempfile::tempdir().unwrap();
         let root = sandbox.path();
-        for version in [LEGACY, "8.4.28"] {
-            let php = Runtime::Php.folder(root, version).unwrap();
-            fs::create_dir_all(php.join("ext")).unwrap();
-            for name in Runtime::Php.required_files() {
-                fs::write(php.join(name), "fixture").unwrap();
-            }
+        // Legacy flat install is `php/` itself.
+        let legacy_php = root.join("php");
+        fs::create_dir_all(legacy_php.join("ext")).unwrap();
+        for name in Runtime::Php.required_files() {
+            fs::write(legacy_php.join(name), "fixture").unwrap();
+        }
+        // Versioned install.
+        let php = root.join("php").join("8.4.28");
+        fs::create_dir_all(php.join("ext")).unwrap();
+        for name in Runtime::Php.required_files() {
+            fs::write(php.join(name), "fixture").unwrap();
         }
         let legacy = root.join("php").join(COMPOSER_DIR);
         fs::create_dir(&legacy).unwrap();
@@ -307,7 +323,7 @@ mod tests {
         );
 
         for version in ["2.2.33", "2.11.3"] {
-            let composer = Runtime::Composer.folder(root, version).unwrap();
+            let composer = root.join("composer").join(version);
             fs::create_dir_all(&composer).unwrap();
             fs::write(composer.join(PHAR), "fixture").unwrap();
         }

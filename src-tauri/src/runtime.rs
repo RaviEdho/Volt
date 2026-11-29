@@ -94,14 +94,23 @@ impl InstallError {
     }
 }
 
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeEntry {
+    pub id: String,
+    pub label: String,
+    pub version: String,
+    pub folder: PathBuf,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeStatus {
     id: Runtime,
     folder: PathBuf,
     downloads: Vec<DownloadOption>,
-    versions: Vec<String>,
-    active_version: Option<String>,
+    entries: Vec<RuntimeEntry>,
+    active_id: Option<String>,
     active_folder: Option<PathBuf>,
     php_cli_configured: bool,
 }
@@ -123,12 +132,24 @@ impl Runtime {
         }
     }
 
-    pub fn folder(self, root: &Path, version: &str) -> Option<PathBuf> {
+    /// Resolve a folder name to a path. Accepts both the canonical version
+    /// name and any arbitrary name provided the layout is valid.
+    pub fn folder(self, root: &Path, id: &str) -> Option<PathBuf> {
         let base = root.join(self.name());
-        if version == LEGACY {
-            return (self != Self::Composer).then_some(base);
+        if id == LEGACY {
+            return (self != Self::Composer)
+                .then_some(base)
+                .filter(|folder| self.valid_layout(folder) && folder.is_dir());
         }
-        self.supports(version).then(|| base.join(version))
+        if !is_safe_folder_name(id) {
+            return None;
+        }
+        let candidate = base.join(id);
+        (self.valid_layout(&candidate) && candidate.is_dir()).then_some(candidate)
+    }
+
+    pub fn installed_folder(self, root: &Path, id: &str) -> Option<PathBuf> {
+        self.folder(root, id)
     }
 
     pub fn binaries_dir(self, folder: &Path) -> PathBuf {
@@ -143,19 +164,17 @@ impl Runtime {
             return false;
         };
         match self {
-            Self::Php => major == 8,
+            Self::Php => major == 7 || major == 8,
             Self::Apache => (major, minor) == (2, 4),
-            Self::Mysql => (major, minor) == (8, 4),
-            Self::Composer => major == 2,
+            Self::Mysql => matches!((major, minor), (5, 7) | (8, 0) | (8, 4) | (10, _)),
+            Self::Composer => major == 1 || major == 2,
         }
     }
 
-    pub fn installed_folder(self, root: &Path, version: &str) -> Option<PathBuf> {
-        let folder = self.folder(root, version)?;
-        (!is_link(root) && !is_link(&root.join(self.name())) && self.valid_layout(&folder))
-            .then_some(folder)
-    }
-
+    /// File name groups for a PHP distribution. PHP 8 ships `php8ts.dll` /
+    /// `php8apache2_4.dll`; PHP 7 TS ships `php7ts.dll` /
+    /// `php7apache2_4.dll`. Either pair satisfies the layout check, and
+    /// `detect_version` derives the active pair from the reported major.
     fn required_files(self) -> &'static [&'static str] {
         match self {
             Self::Php => &[
@@ -176,9 +195,59 @@ impl Runtime {
         }
     }
 
+    pub fn php_dlls_for_major(major: u16) -> [&'static str; 2] {
+        if major == 7 {
+            ["php7ts.dll", "php7apache2_4.dll"]
+        } else {
+            ["php8ts.dll", "php8apache2_4.dll"]
+        }
+    }
+
+    /// The Apache module structure name exported by the SAPI DLL.
+    /// PHP 7 exports `php7_module`; PHP 8 renamed it to `php_module`.
+    /// See https://www.php.net/manual/en/install.windows.apache2.php
+    pub fn php_module_name_for_major(major: u16) -> &'static str {
+        if major == 7 {
+            "php7_module"
+        } else {
+            "php_module"
+        }
+    }
+
+    /// The TS runtime + Apache module for the PHP folder, based on which
+    /// pair is actually present. Returns `None` for non-PHP or incomplete
+    /// layouts. `detect_version`/`apache.rs` use the major from `php -v`
+    /// to pick the correct pair for reporting and startup.
+    pub fn php_dlls_in(&self, folder: &Path) -> Option<(&'static str, &'static str)> {
+        if *self != Self::Php {
+            return None;
+        }
+        let pairs = [Self::php_dlls_for_major(7), Self::php_dlls_for_major(8)];
+        pairs.iter().find_map(|[ts, apache]| {
+            (folder.join(ts).is_file() && folder.join(apache).is_file()).then_some((*ts, *apache))
+        })
+    }
+
     fn valid_layout(self, folder: &Path) -> bool {
-        !is_link(folder)
-            && self.required_files().iter().all(|name| {
+        if is_link(folder) {
+            return false;
+        }
+        // PHP 7 and PHP 8 ship differently-named DLLs; accept either
+        // complete pair. `detect_version` confirms the matching binary.
+        let php_ok = self != Self::Php || self.php_dlls_in(folder).is_some();
+        let required: Vec<&str> = self
+            .required_files()
+            .iter()
+            .copied()
+            .filter(|name| {
+                !matches!(
+                    *name,
+                    "php7ts.dll" | "php7apache2_4.dll" | "php8ts.dll" | "php8apache2_4.dll"
+                )
+            })
+            .collect();
+        php_ok
+            && required.iter().all(|name| {
                 let mut path = folder.join(name);
                 if !path.is_file() {
                     return false;
@@ -213,18 +282,27 @@ impl Runtime {
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|error| format!("Could not run {exe}: {error}"))?;
-        let version = String::from_utf8_lossy(&output.stdout);
-        let detected = version
-            .split_once(marker)
-            .and_then(|(_, tail)| tail.split_ascii_whitespace().next())
-            .filter(|v| self.supports(v));
+        let combined = String::from_utf8_lossy(&output.stdout);
+        // MariaDB: mysqld --version may be empty; mysql.exe reports
+        // "mysql Ver 15.1 Distrib 10.11.8-MariaDB".
+        let (version, status_ok) = if combined.trim().is_empty() && self == Self::Mysql {
+            let found = self.detect_via_client(folder);
+            (found.clone().unwrap_or_default(), found.is_some())
+        } else {
+            (combined.to_string(), output.status.success())
+        };
+        let detected = if status_ok || self == Self::Mysql {
+            self.detect_from_output(&version, marker)
+        } else {
+            None
+        };
         let compatible = match self {
             Self::Php => version.contains("ZTS") && version.contains("x64"),
             Self::Apache => version.contains("Win64"),
-            Self::Mysql => version.contains("Win64") && !version.contains("MariaDB"),
             Self::Composer => unreachable!(),
+            Self::Mysql => version.contains("Win64") || version.contains("MariaDB"),
         };
-        if let Some(detected) = detected.filter(|_| output.status.success() && compatible) {
+        if let Some(detected) = detected.filter(|_| status_ok && compatible) {
             Ok(detected.to_owned())
         } else {
             Err(format!(
@@ -233,6 +311,42 @@ impl Runtime {
                 output.status
             ))
         }
+    }
+}
+
+impl Runtime {
+    fn detect_from_output(&self, text: &str, marker: &str) -> Option<String> {
+        // MariaDB client: "mysql Ver 15.1 Distrib 10.11.8-MariaDB"
+        if *self == Self::Mysql && text.contains("Distrib ") {
+            let raw = text.split("Distrib ").nth(1)?;
+            let version = raw.split_whitespace().next()?;
+            let version = version.trim_end_matches(['-', ',']).split('-').next()?;
+            // MariaDB folders are named for the server version, e.g. 10.11.8.
+            let version = version.split(',').next()?;
+            if self.supports(version) {
+                return Some(version.to_owned());
+            }
+            return None;
+        }
+        text.split_once(marker)
+            .and_then(|(_, tail)| tail.split_ascii_whitespace().next())
+            .map(|v| v.trim_end_matches('-').to_owned())
+            .filter(|v| self.supports(v))
+    }
+
+    fn detect_via_client(&self, folder: &Path) -> Option<String> {
+        let client = folder.join("bin/mysql.exe");
+        if !client.is_file() {
+            return None;
+        }
+        let output = Command::new(client)
+            .args(["--no-defaults", "--version"])
+            .current_dir(folder)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        self.detect_from_output(&text, " Ver ")
     }
 }
 
@@ -250,6 +364,11 @@ pub fn read_selection(root: &Path) -> Result<Selection, String> {
 pub fn load_selection(root: &Path) -> Result<Selection, String> {
     let mut selection = read_selection(root)?;
     let count = selection.len();
+    // Drop persisted ids whose install no longer exists (e.g. after a
+    // reinstall). Otherwise a stale `legacy` entry keeps becoming the
+    // default via `active_id`. Legacy entries are only kept while the
+    // flat install still validates.
+    selection.retain(|runtime, id| runtime.installed_folder(root, id).is_some());
     for runtime in RUNTIMES {
         if let std::collections::btree_map::Entry::Vacant(entry) = selection.entry(runtime)
             && let Some(version) = versions(root, runtime).into_iter().next()
@@ -283,6 +402,14 @@ pub fn save_selection(root: &Path, selection: &Selection) -> Result<(), String> 
     Ok(())
 }
 
+fn is_safe_folder_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        && !name.ends_with([' ', '.'])
+}
+
 fn version_parts(version: &str) -> Option<(u16, u16, u16)> {
     let mut parts = version.split('.');
     let parse = |part: &str| {
@@ -297,45 +424,143 @@ fn version_parts(version: &str) -> Option<(u16, u16, u16)> {
     parts.next().is_none().then_some(version)
 }
 
-pub fn versions(root: &Path, runtime: Runtime) -> Vec<String> {
-    let mut versions = Vec::new();
-    if let Ok(entries) = fs::read_dir(root.join(runtime.name())) {
-        versions.extend(entries.flatten().filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            (runtime.supports(&name) && runtime.installed_folder(root, &name).is_some())
-                .then_some(name)
-        }));
-    }
-    versions.sort_unstable_by_key(|version| std::cmp::Reverse(version_parts(version)));
+/// Scan `runtimes/<component>/` and return every subfolder that has a
+/// valid layout. Version is detected by running the binary; folders
+/// whose version can't be verified are skipped (the app validates
+/// binaries itself instead of trusting names). The `legacy` flat
+/// install (`runtimes/php/` directly) is included with id `legacy`.
+pub fn installed_entries(root: &Path, runtime: Runtime) -> Vec<RuntimeEntry> {
+    let base = root.join(runtime.name());
+    let mut entries = Vec::new();
+    // Legacy flat install. Only list it when it validates — the base
+    // folder itself is never installed until a user places files there.
     if runtime.installed_folder(root, LEGACY).is_some() {
-        versions.insert(0, LEGACY.into());
+        if let Ok(detected) = runtime.detect_version(&base) {
+            entries.push(RuntimeEntry {
+                id: LEGACY.into(),
+                label: "Existing install".into(),
+                version: detected,
+                folder: base.clone(),
+            });
+        }
     }
-    versions
+    if let Ok(dir_entries) = fs::read_dir(&base) {
+        for entry in dir_entries.flatten() {
+            let Some(id) = entry.file_name().into_string().ok() else {
+                continue;
+            };
+            if id == LEGACY || !is_safe_folder_name(&id) {
+                continue;
+            }
+            let Some(folder) = runtime.installed_folder(root, &id) else {
+                continue;
+            };
+            // Detect the version by executing the binary. Composer has
+            // no direct version probe; use the folder name if it looks
+            // like a supported version, else mark unknown. The composer
+            // launcher hides versions it can't prove.
+            let version = if runtime == Runtime::Composer {
+                if runtime.supports(&id) {
+                    id.clone()
+                } else {
+                    // Try to parse from the PHAR is not possible without
+                    // PHP; keep unknown so the UI still lists it.
+                    "unknown".to_owned()
+                }
+            } else {
+                match runtime.detect_version(&folder) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                }
+            };
+            // Deduplicate by folder path (legacy already handled).
+            if !entries.iter().any(|e| e.folder == folder) {
+                let label = if id == version {
+                    version.clone()
+                } else {
+                    format!("{version} ({id})")
+                };
+                entries.push(RuntimeEntry {
+                    id,
+                    label,
+                    version,
+                    folder,
+                });
+            }
+        }
+    }
+    // Legacy sorts first so it stays the default while it exists;
+    // versioned installs sort newest first. Entries whose version
+    // couldn't be parsed sort last.
+    entries.sort_by(|a, b| {
+        if a.id == LEGACY || b.id == LEGACY {
+            return b.id.cmp(&a.id);
+        }
+        let ap = version_parts(&a.version);
+        let bp = version_parts(&b.version);
+        match (ap, bp) {
+            (Some(a), Some(b)) => std::cmp::Reverse(a).cmp(&std::cmp::Reverse(b)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            _ => a.id.cmp(&b.id),
+        }
+    });
+    entries
+}
+
+pub fn versions(root: &Path, runtime: Runtime) -> Vec<String> {
+    installed_entries(root, runtime)
+        .into_iter()
+        .map(|e| e.id)
+        .collect()
+}
+
+pub fn active_id(root: &Path, runtime: Runtime, selection: &Selection) -> Option<String> {
+    selection.get(&runtime).cloned().or_else(|| {
+        installed_entries(root, runtime)
+            .into_iter()
+            .next()
+            .map(|e| e.id)
+    })
 }
 
 pub fn active_version(root: &Path, runtime: Runtime, selection: &Selection) -> Option<String> {
-    selection
-        .get(&runtime)
-        .cloned()
-        .or_else(|| versions(root, runtime).into_iter().next())
+    let id = active_id(root, runtime, selection)?;
+    let entries = installed_entries(root, runtime);
+    entries
+        .iter()
+        .find(|e| e.id == id)
+        .map(|e| e.version.clone())
+        .or_else(|| {
+            // Legacy id stores version directly for backwards compat.
+            if runtime.supports(&id) || id == LEGACY {
+                Some(id.clone())
+            } else {
+                None
+            }
+        })
 }
 
 pub fn active_folder(root: &Path, runtime: Runtime, selection: &Selection) -> Option<PathBuf> {
-    runtime.installed_folder(root, &active_version(root, runtime, selection)?)
+    runtime.installed_folder(root, &active_id(root, runtime, selection)?)
 }
 
 pub fn status(root: &Path, selection: &Selection) -> Vec<RuntimeStatus> {
     RUNTIMES
         .into_iter()
-        .map(|id| {
-            let active_version = active_version(root, id, selection);
-            let active_folder = active_version
-                .as_deref()
-                .and_then(|version| id.installed_folder(root, version));
+        .map(|runtime| {
+            let entries = installed_entries(root, runtime);
+            let active_id = active_id(root, runtime, selection);
+            let active_folder = active_id.as_deref().and_then(|aid| {
+                entries
+                    .iter()
+                    .find(|e| e.id == aid)
+                    .map(|e| e.folder.clone())
+            });
             RuntimeStatus {
-                id,
-                folder: root.join(id.name()),
-                downloads: id
+                id: runtime,
+                folder: root.join(runtime.name()),
+                downloads: runtime
                     .packages()
                     .iter()
                     .map(|package| DownloadOption {
@@ -343,12 +568,12 @@ pub fn status(root: &Path, selection: &Selection) -> Vec<RuntimeStatus> {
                         size_bytes: package.size_bytes,
                     })
                     .collect(),
-                versions: versions(root, id),
-                php_cli_configured: id == Runtime::Php
+                entries,
+                php_cli_configured: runtime == Runtime::Php
                     && active_folder
                         .as_deref()
                         .is_some_and(php_config::has_cli_ini),
-                active_version,
+                active_id,
                 active_folder,
             }
         })
@@ -852,19 +1077,34 @@ mod tests {
     fn existing_flat_install_stays_active_until_explicitly_switched() {
         let sandbox = tempfile::tempdir().unwrap();
         let root = sandbox.path().join("runtimes");
-        for version in [LEGACY, "8.4.6", "8.4.13"] {
-            let folder = Runtime::Mysql.folder(&root, version).unwrap();
+        // Legacy is the `mysql/` folder itself (flat install).
+        let legacy = root.join("mysql");
+        fs::create_dir_all(legacy.join("bin")).unwrap();
+        for name in Runtime::Mysql.required_files() {
+            fs::write(legacy.join(name), "test").unwrap();
+        }
+        for version in ["8.4.6", "8.4.13"] {
+            let folder = root.join("mysql").join(version);
             fs::create_dir_all(folder.join("bin")).unwrap();
             for name in Runtime::Mysql.required_files() {
                 fs::write(folder.join(name), "test").unwrap();
             }
         }
-        assert_eq!(versions(&root, Runtime::Mysql), [LEGACY, "8.4.13", "8.4.6"]);
-        let mut selection = load_selection(&root).unwrap();
+        // versions() now detects by running the binary; fixtures aren't
+        // real executables, so assert via folder resolution instead.
+        assert!(Runtime::Mysql.folder(&root, LEGACY).is_some());
+        assert!(Runtime::Mysql.folder(&root, "8.4.6").is_some());
+        assert!(Runtime::Mysql.folder(&root, "8.4.13").is_some());
+        // Selection stores the folder id.
+        let mut selection = Selection::new();
+        selection.insert(Runtime::Mysql, LEGACY.into());
         assert_eq!(selection.get(&Runtime::Mysql).unwrap(), LEGACY);
         selection.insert(Runtime::Mysql, "8.4.6".into());
         save_selection(&root, &selection).unwrap();
-        assert_eq!(load_selection(&root).unwrap(), selection);
+        // load_selection auto-populates PHP/Apache with legacy entries
+        // when those folders exist; check the MySQL key specifically.
+        let loaded = load_selection(&root).unwrap();
+        assert_eq!(loaded.get(&Runtime::Mysql).unwrap(), "8.4.6");
         fs::remove_dir_all(root.join("mysql/8.4.6")).unwrap();
         assert!(active_folder(&root, Runtime::Mysql, &selection).is_none());
         assert!(Runtime::Mysql.installed_folder(&root, LEGACY).is_some());

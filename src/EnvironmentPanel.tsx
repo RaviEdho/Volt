@@ -6,12 +6,18 @@ import Icon from "./Icon";
 export type RuntimeId = "php" | "apache" | "mysql" | "composer";
 export type ManagedFolders = Partial<Record<RuntimeId, string>>;
 
+type RuntimeEntry = {
+  id: string;
+  label: string;
+  version: string;
+  folder: string;
+};
 type Runtime = {
   id: RuntimeId;
   folder: string;
   downloads: { version: string; sizeBytes: number }[];
-  versions: string[];
-  activeVersion: string | null;
+  entries: RuntimeEntry[];
+  activeId: string | null;
   activeFolder: string | null;
   phpCliConfigured: boolean;
 };
@@ -39,7 +45,7 @@ const runtimeInfo = {
   composer: { name: "Composer", icon: "terminal", endpoint: null },
 } as const;
 const desktop = isTauri();
-const versionLabel = (version: string) => version === "legacy" ? "Existing install" : version;
+const versionLabel = (id: string) => id === "legacy" ? "Existing install" : id;
 const megabytes = new Intl.NumberFormat(undefined, { style: "unit", unit: "megabyte", maximumFractionDigits: 1 });
 const downloadSize = (bytes: number) => megabytes.format(bytes / 1_000_000);
 
@@ -71,9 +77,10 @@ function RuntimeCard({ id, runtime, locked, busy, run, install, phpAvailable, co
 }) {
   const [selectedDownload, setSelectedDownload] = useState("");
   const { name, icon, endpoint } = runtimeInfo[id];
-  const available = runtime?.downloads.filter(({ version }) => !runtime.versions.includes(version)) ?? [];
+  const installedVersions = new Set((runtime?.entries ?? []).map(e => e.version));
+  const available = runtime?.downloads.filter(({ version }) => !installedVersions.has(version)) ?? [];
   const download = available.find(({ version }) => version === selectedDownload) ?? available[0];
-  const active = runtime?.activeVersion;
+  const active = runtime?.activeId;
   const composer = id === "composer";
 
   const importRuntime = (directory = false) => run(`Importing ${name}…`, async () => {
@@ -102,15 +109,15 @@ function RuntimeCard({ id, runtime, locked, busy, run, install, phpAvailable, co
           aria-label={`Active ${name} version`}
           aria-describedby={locked ? `runtime-${id}-locked` : undefined}
           value={active ?? ""}
-          disabled={busy || locked || !runtime?.versions.length}
+          disabled={busy || locked || !runtime?.entries.length}
           onChange={event => {
             const version = event.target.value;
             void run(`Switching ${name}…`, () => invoke<Status>("select_runtime", { component: id, version }));
           }}
         >
           {!active && <option value="">{composerLauncher ? "PHP-bundled copy" : runtime ? "Not installed" : "—"}</option>}
-          {active && !runtime?.versions.includes(active) && <option value={active} disabled>{versionLabel(active)} (missing)</option>}
-          {runtime?.versions.map(version => <option key={version} value={version}>{versionLabel(version)}</option>)}
+          {active && !runtime?.entries.some(e => e.id === active) && <option value={active} disabled>{versionLabel(active)} (missing)</option>}
+          {runtime?.entries.map(e => <option key={e.id} value={e.id}>{e.id === e.version ? e.version : `${e.version} (${e.id})`}</option>)}
         </select>
       </label>
       {locked && <span className="sr-only" id={`runtime-${id}-locked`}>Stop {id === "mysql" ? "MySQL" : "Apache"} to switch versions.</span>}
@@ -147,7 +154,7 @@ function RuntimeCard({ id, runtime, locked, busy, run, install, phpAvailable, co
                   <span className="note">Enable Laravel and database extensions for command-line PHP.</span>
                 </div>
               )}
-              <p className="note">{composer ? "Only import Composer 2 releases you trust. Volt runs the PHAR with PHP to check the version." : "Only import binaries you trust. Volt runs them to check the version."}</p>
+              <p className="note">{composer ? "Only import Composer 1 or 2 releases you trust. Volt runs the PHAR with PHP to check the version." : "Only import binaries you trust. Volt runs them to check the version. PHP 7/8 TS, MySQL 5.7/8.0/8.4, MariaDB 10.x and Apache 2.4 are supported."}</p>
               <dl className="metadata">
                 <div>
                   <dt>{runtime.activeFolder ? "Install path" : "Runtime folder"}</dt>
