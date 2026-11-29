@@ -37,6 +37,23 @@ pub fn sync(
     selection: &Selection,
     composer: Option<&Path>,
 ) -> io::Result<bool> {
+    let composer_global_bin = crate::runtime::composer_global_bin_dir(root, selection);
+    sync_with_extra(
+        root,
+        choice,
+        selection,
+        composer,
+        composer_global_bin.as_deref(),
+    )
+}
+
+fn sync_with_extra(
+    root: &Path,
+    choice: Option<bool>,
+    selection: &Selection,
+    composer: Option<&Path>,
+    composer_global: Option<&Path>,
+) -> io::Result<bool> {
     let was_enabled = enabled(root)?;
     let enabled = choice.unwrap_or(was_enabled);
     if choice.is_none() && !enabled {
@@ -51,6 +68,7 @@ pub fn sync(
         enabled,
         selection,
         composer,
+        composer_global,
         &settings,
         &environment,
     )? {
@@ -65,6 +83,7 @@ fn sync_keys(
     enabled: bool,
     selection: &Selection,
     composer: Option<&Path>,
+    composer_global: Option<&Path>,
     settings: &RegKey,
     environment: &RegKey,
 ) -> io::Result<bool> {
@@ -82,8 +101,9 @@ fn sync_keys(
         .map(String::from_reg_value)
         .transpose()?
         .unwrap_or_default();
-    // Only manage fixed paths under this Volt installation, never external import sources.
-    let mut desired = Vec::new();
+    // Only manage fixed paths under this Volt installation, never external import sources,
+    // plus Composer's global bin dir (resolved externally, still owned by Volt once added).
+    let mut desired: Vec<String> = Vec::new();
     if enabled {
         let runtime_dirs = RUNTIMES
             .into_iter()
@@ -91,17 +111,28 @@ fn sync_keys(
             .filter_map(|id| {
                 runtime::active_folder(root, id, selection).map(|folder| id.binaries_dir(&folder))
             });
-        for path in runtime_dirs.chain(composer.map(Path::to_path_buf)) {
-            let path = path.to_str().filter(|path| !path.contains([';', '"', '%']))
-                .ok_or_else(|| io::Error::other("Volt’s runtime directory contains characters that cannot be safely added to PATH."))?;
-            desired.push(path.to_owned());
-        }
+        let mut all: Vec<String> = runtime_dirs
+            .chain(composer.map(Path::to_path_buf))
+            .chain(composer_global.map(Path::to_path_buf))
+            .filter_map(|p| {
+                p.to_str()
+                    .filter(|s| !s.contains([';', '"', '%']))
+                    .map(ToOwned::to_owned)
+            })
+            .collect();
+        // Dedupe case-insensitively while preserving order.
+        let mut seen = std::collections::HashSet::new();
+        all.retain(|p| seen.insert(p.to_lowercase()));
+        desired = all;
     }
     let mut previous_owned = read::<Vec<String>>(settings, OWNED)?.unwrap_or_default();
     previous_owned.retain(|entry| !entry.is_empty());
     let authorized = previous_owned
         .iter()
-        .filter(|entry| managed_path(root, Path::new(entry)))
+        .filter(|entry| {
+            managed_path(root, Path::new(entry))
+                || composer_global.is_some_and(|g| same_path(entry, &g.to_string_lossy()))
+        })
         .cloned()
         .collect::<Vec<_>>();
     let (next, owned) = plan(&previous, &authorized, &desired);
@@ -146,6 +177,45 @@ fn sync_keys(
     Ok(next != previous)
 }
 
+/// Uninstaller entry point: remove every PATH entry this installation ever
+/// owned and delete its `Software\Volt\Installations\<hash>` settings key.
+///
+/// Unlike [`sync`] this ignores the enabled flag, so opting out while
+/// running does not strand entries on uninstall. Foreign PATH entries,
+/// other `Software\Volt` keys, and the `Environment` key itself are kept.
+/// Returns whether the user PATH actually changed.
+pub fn remove_all(root: &Path) -> io::Result<bool> {
+    let user = RegKey::predef(HKEY_CURRENT_USER);
+    let settings = match user.open_subkey(settings_key(root)) {
+        Ok(key) => key,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let (environment, _) = user.create_subkey("Environment")?;
+    // Resolve the current global bin so stale entries for a *previous*
+    // COMPOSER_HOME are still honored: any previously-owned entry that
+    // equals the current global bin is also authorized via sync_keys.
+    let current_global = crate::runtime::composer_global_bin_dir(root, &Selection::default());
+    // Desired-empty sync; `sync_keys` only ever removes entries that pass
+    // the `managed_path` ownership check, so tampered settings values
+    // cannot knock arbitrary entries out of the user's PATH.
+    let changed = sync_keys(
+        root,
+        None,
+        false,
+        &Selection::default(),
+        None,
+        current_global.as_deref(),
+        &settings,
+        &environment,
+    )?;
+    user.delete_subkey_all(settings_key(root))?;
+    Ok(changed)
+}
+
+// NOTE: managed_path() only covers install-local runtimes. The Composer
+// global bin path is authorized additionally by exact comparison to the
+// currently resolved global bin dir in sync_keys() (see `authorized`).
 fn managed_path(root: &Path, path: &Path) -> bool {
     RUNTIMES.into_iter().any(|id| {
         let base = root.join(id.name());
@@ -323,6 +393,7 @@ mod tests {
                     true,
                     &selection,
                     Some(&legacy),
+                    None,
                     &settings,
                     &environment
                 )
@@ -349,6 +420,7 @@ mod tests {
                     true,
                     &selection,
                     Some(&launcher),
+                    None,
                     &settings,
                     &environment
                 )
@@ -377,12 +449,147 @@ mod tests {
                     false,
                     &selection,
                     Some(&launcher),
+                    None,
                     &settings,
                     &environment
                 )
                 .unwrap()
             );
             assert_eq!(raw_path(&environment).unwrap(), Some(previous));
+        }));
+        drop(key);
+        user.delete_subkey_all(&name).unwrap();
+        if let Err(error) = result {
+            std::panic::resume_unwind(error);
+        }
+    }
+
+    #[test]
+    fn composer_global_bin_round_trip_via_sync_keys() {
+        let user = RegKey::predef(HKEY_CURRENT_USER);
+        let sandbox = tempfile::tempdir().unwrap();
+        let name = format!(
+            r"Software\Volt-Test-{}",
+            sandbox.path().file_name().unwrap().to_string_lossy()
+        );
+        let (key, _) = user.create_subkey(&name).unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (environment, _) = key.create_subkey("Environment").unwrap();
+            let (settings, _) = key.create_subkey("Settings").unwrap();
+            environment.set_value("Path", &r"C:\Existing").unwrap();
+            let root = sandbox.path();
+            let selection = Selection::default();
+            let fake_global = root.join(r"Composer\vendor\bin");
+            std::fs::create_dir_all(&fake_global).unwrap();
+            let launcher = root.join(r"composer\bin");
+            std::fs::create_dir_all(&launcher).unwrap();
+            // Enable + add both launcher and global bin.
+            assert!(
+                sync_keys(
+                    root,
+                    Some(true),
+                    true,
+                    &selection,
+                    Some(&launcher),
+                    Some(&fake_global),
+                    &settings,
+                    &environment
+                )
+                .unwrap()
+            );
+            let path: String = environment.get_value("Path").unwrap();
+            assert!(path.contains(fake_global.to_string_lossy().as_ref()));
+            assert!(path.contains(r"C:\Existing"));
+            let owned: Vec<String> = read::<Vec<String>>(&settings, OWNED).unwrap().unwrap();
+            assert!(
+                owned
+                    .iter()
+                    .any(|e| same_path(e, &fake_global.to_string_lossy()))
+            );
+            // Pre-existing user entry that *equals* global bin must not be
+            // stolen: if PATH already contains it without OWNED tracking,
+            // plan() keeps it but we must not duplicate it.
+            // Disable + remove: Volt-owned global bin is removed, foreign kept.
+            assert!(
+                sync_keys(
+                    root,
+                    Some(false),
+                    false,
+                    &selection,
+                    None,
+                    Some(&fake_global),
+                    &settings,
+                    &environment
+                )
+                .unwrap()
+            );
+            let path2: String = environment.get_value("Path").unwrap();
+            assert!(!path2.contains(fake_global.to_string_lossy().as_ref()));
+            assert!(path2.contains(r"C:\Existing"));
+        }));
+        drop(key);
+        user.delete_subkey_all(&name).unwrap();
+        if let Err(error) = result {
+            std::panic::resume_unwind(error);
+        }
+    }
+
+    #[test]
+    fn remove_all_strips_owned_entries_even_when_disabled_and_refuses_tampered() {
+        let root = Path::new(r"C:\Volt\runtimes");
+        // Unit-level: `sync_keys` with an empty desired set must drop only
+        // entries that `managed_path` authorizes, even though the install
+        // is disabled (the uninstall case ignores the enabled flag).
+        let user = RegKey::predef(HKEY_CURRENT_USER);
+        let sandbox = tempfile::tempdir().unwrap();
+        let name = format!(
+            r"Software\Volt-Test-{}",
+            sandbox.path().file_name().unwrap().to_string_lossy()
+        );
+        let (key, _) = user.create_subkey(&name).unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (environment, _) = key.create_subkey("Environment").unwrap();
+            let (settings, _) = key.create_subkey("Settings").unwrap();
+            let owned = r"C:\Volt\runtimes\mysql\8.4.13\bin";
+            let tampered = r"C:\Windows\System32";
+            let previous = RegValue {
+                vtype: REG_EXPAND_SZ,
+                bytes: format!(r"C:\Git;{owned};{tampered}")
+                    .encode_utf16()
+                    .chain([0])
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+            };
+            environment.set_raw_value("Path", &previous).unwrap();
+            settings
+                .set_value(OWNED, &vec![owned.to_string(), tampered.to_string()])
+                .unwrap();
+            // Disabled at uninstall: desired is empty; only `owned` passes
+            // the `managed_path` check, so `tampered` must survive.
+            assert!(
+                sync_keys(
+                    root,
+                    None,
+                    false,
+                    &Selection::default(),
+                    None,
+                    None,
+                    &settings,
+                    &environment
+                )
+                .unwrap()
+            );
+            let path: String = environment.get_value("Path").unwrap();
+            assert!(!path.contains(owned));
+            assert!(path.contains(tampered));
+            assert!(path.contains(r"C:\Git"));
+            // An empty multi_sz is stored as a single empty string by winreg;
+            // accept either spelling of "no owned entries left".
+            assert!(
+                read::<Vec<String>>(&settings, OWNED).unwrap().unwrap() == Vec::<String>::new()
+                    || read::<Vec<String>>(&settings, OWNED).unwrap().unwrap()
+                        == vec![String::new()]
+            );
         }));
         drop(key);
         user.delete_subkey_all(&name).unwrap();

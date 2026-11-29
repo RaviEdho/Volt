@@ -27,6 +27,64 @@ fn legacy_folder(php: &Path) -> Option<PathBuf> {
     .then_some(dir)
 }
 
+/// Resolve Composer's global bin directory for the current user.
+/// Prefer `composer config --global bin-dir --absolute` via the active PHP
+/// + PHAR (respects COMPOSER_HOME and custom bin-dir), falling back to
+/// `%APPDATA%\Composer\vendor\bin` when Composer isn't runnable yet.
+/// Returns None when no plausible absolute directory can be determined.
+pub fn global_bin_dir(root: &Path, selection: &Selection) -> Option<PathBuf> {
+    // Try to get the real location from Composer itself.
+    if let Ok(launcher) = sync_launcher(root, selection) {
+        if let Some(bin) = launcher {
+            let exe = bin.join(super::LAUNCHER);
+            if exe.is_file() {
+                let output = std::process::Command::new(&exe)
+                    .args(["config", "--global", "bin-dir", "--absolute"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                    .unwrap_or_default();
+                if let Some(candidate) = parse_composer_bin_dir(&output) {
+                    if candidate.is_absolute() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+    }
+    // Fallback: default Composer home.
+    std::env::var_os("APPDATA").map(|base| {
+        let mut p = PathBuf::from(base);
+        p.push("Composer");
+        p.push("vendor");
+        p.push("bin");
+        p
+    })
+}
+
+fn parse_composer_bin_dir(output: &str) -> Option<PathBuf> {
+    // Composer prints either a plain path or JSON with "bin-dir" to stdout.
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // JSON form: {"bin-dir":"C:\\...\\vendor\\bin"}
+    if trimmed.starts_with('{') {
+        if let Ok(map) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if let Some(s) = map.get("bin-dir").and_then(|v| v.as_str()) {
+                return Some(PathBuf::from(s));
+            }
+        }
+        return None;
+    }
+    // Plain path only (ignore warnings, blank lines).
+    let line = trimmed
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.to_ascii_lowercase().starts_with("warning"))?;
+    Some(PathBuf::from(line))
+}
+
 pub(super) fn stage_import(root: &Path, source: &str, staging: &Path) -> Result<String, String> {
     let path = Path::new(source);
     if !path.is_absolute()

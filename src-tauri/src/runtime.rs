@@ -16,7 +16,10 @@ mod composer;
 #[path = "download.rs"]
 mod download;
 use composer::PHAR;
-pub use composer::{COMPOSER_DIR, LAUNCHER, LAUNCHER_DIR, sync_launcher as sync_composer_launcher};
+pub use composer::{
+    COMPOSER_DIR, LAUNCHER, LAUNCHER_DIR, global_bin_dir as composer_global_bin_dir,
+    sync_launcher as sync_composer_launcher,
+};
 pub use download::Downloads;
 use download::download;
 
