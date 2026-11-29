@@ -1,4 +1,4 @@
-use crate::runtime::{self, COMPOSER_DIR, LAUNCHER_DIR, LEGACY, RUNTIMES, Runtime, Selection};
+use crate::runtime::{self, COMPOSER_DIR, LAUNCHER_DIR, RUNTIMES, Runtime, Selection};
 use sha2::{Digest, Sha256};
 use std::{fmt::Write, io, path::Path};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -216,6 +216,11 @@ pub fn remove_all(root: &Path) -> io::Result<bool> {
 // NOTE: managed_path() only covers install-local runtimes. The Composer
 // global bin path is authorized additionally by exact comparison to the
 // currently resolved global bin dir in sync_keys() (see `authorized`).
+// A folder name is managed as long as it is a safe single component (the
+// same check `installed_folder()` applies), not only when it parses as a
+// supported version — imported installs keep arbitrary folder names
+// (e.g. `php\php-8.4`) and their PATH entries must still be removable
+// when the active version is switched or PATH management is disabled.
 fn managed_path(root: &Path, path: &Path) -> bool {
     RUNTIMES.into_iter().any(|id| {
         let base = root.join(id.name());
@@ -239,7 +244,7 @@ fn managed_path(root: &Path, path: &Path) -> bool {
                 && folder
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|v| id.supports(v) && v != LEGACY))
+                    .is_some_and(runtime::is_safe_folder_name))
     })
 }
 
@@ -334,17 +339,63 @@ mod tests {
             r"composer\bin",
             r"php\volt-composer",
             r"php\8.4.28\volt-composer",
+            // Imported installs keep arbitrary folder names; their
+            // bundle dir is still managed.
+            r"php\php-8.4\volt-composer",
         ] {
-            assert!(managed_path(root, &root.join(folder)));
+            assert!(managed_path(root, &root.join(folder)), "{folder}");
         }
         for folder in [
             r"composer\2.11.3",
             r"composer\2.11.3\bin",
-            r"php\custom\volt-composer",
             r"mysql\8.4.13\volt-composer",
+            r"php\volt-composer\nested",
+            r"php\..\volt-composer",
         ] {
-            assert!(!managed_path(root, &root.join(folder)));
+            assert!(!managed_path(root, &root.join(folder)), "{folder}");
         }
+    }
+
+    #[test]
+    fn managed_paths_follow_folder_ids_not_version_names() {
+        let root = Path::new(r"C:\Volt\runtimes");
+        // Version-named installs (canonical) and imported installs with
+        // arbitrary folder names must both be removable on switch/disable.
+        for folder in [
+            r"php",
+            r"php\8.4.28",
+            r"php\php-8.4",
+            // Apache/MySQL expose `bin/`; the legacy install is
+            // `runtimes/apache/bin` (the flat folder itself is `bin`'s parent).
+            r"apache\bin",
+            r"apache\2.4.63\bin",
+            r"apache\Apache24\bin",
+            r"mysql\bin",
+            r"mysql\8.4.13\bin",
+            r"mysql\mysql-8.4.13\bin",
+        ] {
+            assert!(managed_path(root, &root.join(folder)), "{folder}");
+        }
+        // Unsafe names, nested/longer trees, and foreign roots are not
+        // Volt-owned: an attacker-crafted `PathEntries` value must not
+        // be able to delete an arbitrary PATH entry.
+        for folder in [
+            r"php\8.4.28\bin",
+            r"php\..",
+            r"php\a:b",
+            r"php\a/b",
+            r"php\a\b",
+            r"php\a\b\bin",
+            r"mysql\8.4.13",
+            r"mysql\8.4.13\bin\nested",
+            r"mysql\8.4.13\other",
+            r"composer\bin\nested",
+            r"composer\2.11.3\bin",
+        ] {
+            assert!(!managed_path(root, &root.join(folder)), "{folder}");
+        }
+        assert!(!managed_path(root, Path::new(r"C:\Other\php\8.4.28")));
+        assert!(!managed_path(root, Path::new(r"C:\Volt\php\8.4.28")));
     }
 
     #[test]
@@ -446,9 +497,80 @@ mod tests {
                     .unwrap()
                     .contains(&legacy.display().to_string())
             );
+            // The old active folder must be dropped from the owned set.
             let owned2: Vec<String> = read::<Vec<String>>(&settings, OWNED).unwrap().unwrap();
+            assert!(!owned2.contains(&dir.display().to_string()));
+            assert!(!owned2.contains(&legacy.display().to_string()));
             assert!(owned2.contains(&other.display().to_string()));
             assert!(owned2.contains(&launcher.display().to_string()));
+            // Switching to a folder whose name is not a version must
+            // still drop the previous PHP entry. `php\php-8.4` is an
+            // imported folder id (detected version is separate).
+            // PHP folders need a valid layout for `active_folder` to
+            // resolve them (empty folders are not installs).
+            let write_php = |folder: &Path| {
+                std::fs::create_dir_all(folder.join("ext")).unwrap();
+                for name in [
+                    "php.exe",
+                    "php8ts.dll",
+                    "php8apache2_4.dll",
+                    "ext/php_pdo_mysql.dll",
+                ] {
+                    std::fs::write(folder.join(name), "test").unwrap();
+                }
+            };
+            let php_old = root.join(r"php\8.4.28");
+            write_php(&php_old);
+            let php_new = root.join(r"php\php-8.4");
+            write_php(&php_new);
+            selection.insert(crate::runtime::Runtime::Php, "8.4.28".into());
+            assert!(
+                sync_keys(
+                    root,
+                    Some(true),
+                    true,
+                    &selection,
+                    Some(&launcher),
+                    None,
+                    &settings,
+                    &environment
+                )
+                .unwrap()
+            );
+            let php_old_bin = php_old.display().to_string();
+            let php_new_bin = php_new.display().to_string();
+            assert!(
+                read::<String>(&environment, "Path")
+                    .unwrap()
+                    .unwrap()
+                    .contains(&php_old_bin)
+            );
+            selection.insert(crate::runtime::Runtime::Php, "php-8.4".into());
+            assert!(
+                sync_keys(
+                    root,
+                    None,
+                    true,
+                    &selection,
+                    Some(&launcher),
+                    None,
+                    &settings,
+                    &environment
+                )
+                .unwrap()
+            );
+            let path_after_switch: String = environment.get_value("Path").unwrap();
+            assert!(
+                !path_after_switch.contains(&php_old_bin),
+                "old PHP folder must leave PATH on switch: {path_after_switch}"
+            );
+            assert!(
+                path_after_switch.contains(&php_new_bin),
+                "new PHP folder must enter PATH: {path_after_switch}"
+            );
+            let owned3: Vec<String> = read::<Vec<String>>(&settings, OWNED).unwrap().unwrap();
+            assert!(!owned3.contains(&php_old_bin));
+            assert!(owned3.contains(&php_new_bin));
             assert!(
                 sync_keys(
                     root,
@@ -461,6 +583,11 @@ mod tests {
                     &environment
                 )
                 .unwrap()
+            );
+            let final_path: String = environment.get_value("Path").unwrap();
+            assert!(
+                !final_path.contains(&php_new_bin),
+                "custom-named PHP folder must leave PATH on disable: {final_path}"
             );
             assert_eq!(raw_path(&environment).unwrap(), Some(previous));
         }));
@@ -558,10 +685,14 @@ mod tests {
             let (environment, _) = key.create_subkey("Environment").unwrap();
             let (settings, _) = key.create_subkey("Settings").unwrap();
             let owned = r"C:\Volt\runtimes\mysql\8.4.13\bin";
+            // Imported folder with a non-version name: previously stranded
+            // in PATH on switch/disable because `managed_path` required
+            // the folder name to parse as a supported version.
+            let custom = r"C:\Volt\runtimes\mysql\mysql-8.4.13\bin";
             let tampered = r"C:\Windows\System32";
             let previous = RegValue {
                 vtype: REG_EXPAND_SZ,
-                bytes: format!(r"C:\Git;{owned};{tampered}")
+                bytes: format!(r"C:\Git;{owned};{custom};{tampered}")
                     .encode_utf16()
                     .chain([0])
                     .flat_map(u16::to_le_bytes)
@@ -569,7 +700,10 @@ mod tests {
             };
             environment.set_raw_value("Path", &previous).unwrap();
             settings
-                .set_value(OWNED, &vec![owned.to_string(), tampered.to_string()])
+                .set_value(
+                    OWNED,
+                    &vec![owned.to_string(), custom.to_string(), tampered.to_string()],
+                )
                 .unwrap();
             // Disabled at uninstall: desired is empty; only `owned` passes
             // the `managed_path` check, so `tampered` must survive.
@@ -588,6 +722,7 @@ mod tests {
             );
             let path: String = environment.get_value("Path").unwrap();
             assert!(!path.contains(owned));
+            assert!(!path.contains(custom));
             assert!(path.contains(tampered));
             assert!(path.contains(r"C:\Git"));
             // An empty multi_sz is stored as a single empty string by winreg;

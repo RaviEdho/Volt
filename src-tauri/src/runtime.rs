@@ -402,7 +402,7 @@ pub fn save_selection(root: &Path, selection: &Selection) -> Result<(), String> 
     Ok(())
 }
 
-fn is_safe_folder_name(name: &str) -> bool {
+pub(crate) fn is_safe_folder_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."
