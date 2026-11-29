@@ -37,6 +37,12 @@ impl Layout {
     pub fn webview_settings(&self) -> PathBuf {
         self.0.join("config").join("webview")
     }
+
+    /// The install folder, beside `volt.exe`.
+    #[allow(dead_code)]
+    pub fn root(&self) -> &Path {
+        &self.0
+    }
 }
 
 #[cfg(test)]

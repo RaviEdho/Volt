@@ -1,5 +1,6 @@
 #[cfg(windows)]
 mod apache;
+pub mod cleanup;
 #[cfg(windows)]
 mod hosts;
 #[cfg(windows)]

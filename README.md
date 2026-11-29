@@ -26,7 +26,9 @@ C:\Volt\
   config\
 ```
 
-Runtimes, databases, and settings live next to `volt.exe` even when you choose a different install folder. Updates and uninstall leave those folders in place. Data from the earlier AppData-based preview stays untouched. `npm run tauri dev` uses the project's ignored `.volt-dev` folder instead. Windows user PATH entries and `.test` hosts mappings are still stored by Windows.
+Runtimes, databases, and settings live next to `volt.exe` even when you choose a different install folder. Updates leave those folders in place. Data from the earlier AppData-based preview stays untouched. `npm run tauri dev` uses the project's ignored `.volt-dev` folder instead. Windows user PATH entries and `.test` hosts mappings are still stored by Windows.
+
+When you uninstall, a **Delete Volt data** checkbox (checked by default) removes the `runtimes`, `data`, and `config` folders — including MySQL databases — plus Volt-managed user PATH entries and Volt-managed `.test` hosts entries (which need a UAC prompt), and any leftover AppData copy from the earlier preview. Uncheck it to keep runtimes and databases for a reinstall. Volt does not delete project folders, which are referenced — never copied — by the project list.
 
 Maintainers: see the [release guide](docs/RELEASING.md) for versioning and GitHub releases.
 

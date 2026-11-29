@@ -3,6 +3,15 @@ use std::{env, os::windows::process::CommandExt, path::PathBuf, process::Command
 
 const SCRIPT: &str = include_str!("sync_hosts.ps1");
 
+/// Uninstaller entry point: remove every Volt-managed `.test` hosts entry.
+///
+/// Unlike [`sync`] this passes no names, so the shared `Sync-VoltHosts`
+/// cleanup removes all managed lines in one go. It still needs an elevated
+/// (UAC) PowerShell because the hosts file is machine-global.
+pub fn remove_all() -> Result<(), String> {
+    sync(&[])
+}
+
 pub fn sync(slugs: &[String]) -> Result<(), String> {
     // Only validated DNS labels go into the elevated script. Never elevate a project path or file.
     let names = crate::projects::hosts(slugs)?
