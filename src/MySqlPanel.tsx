@@ -8,6 +8,8 @@ type Status = {
   error: string | null;
   logs: string;
   dataDir: string;
+  rootPassword: string | null;
+  rootPasswordMissing: boolean;
 };
 
 type Started = { status: Status; temporaryPassword: string | null };
@@ -21,6 +23,9 @@ export default function MySqlPanel({ installed, onRunningChange }: {
   const [busy, setBusy] = useState<"start" | "stop" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [password, setPassword] = useState<{ value: string; dataDir: string } | null>(null);
+  const [showPassword, setShowPassword] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [resetting, setResetting] = useState(false);
 
   useEffect(() => {
     if (!desktop || busy) return;
@@ -31,7 +36,12 @@ export default function MySqlPanel({ installed, onRunningChange }: {
       checking = true;
       try {
         const next = await invoke<Status>("mysql_status");
-        if (active) setStatus(next);
+        if (active) {
+          setStatus(next);
+          if (next.rootPassword) { const rootPassword = next.rootPassword; setPassword(previous => previous?.value === rootPassword && previous.dataDir === next.dataDir ? previous : { value: rootPassword, dataDir: next.dataDir }); }
+          else if (!next.rootPasswordMissing) setPassword(previous => previous?.dataDir === next.dataDir ? previous : null);
+          else setPassword({ value: "", dataDir: next.dataDir });
+        }
       } catch (error) {
         if (active) setError(String(error));
       } finally {
@@ -46,6 +56,27 @@ export default function MySqlPanel({ installed, onRunningChange }: {
     };
   }, [busy]);
 
+  async function resetPassword() {
+    setResetting(true);
+    setError(null);
+    try {
+      const next = await invoke<Started>("reset_mysql_password");
+      setStatus(next.status);
+      if (next.temporaryPassword) {
+        setPassword({ value: next.temporaryPassword, dataDir: next.status.dataDir });
+        setShowPassword(false);
+      } else if (next.status.rootPassword) {
+        setPassword({ value: next.status.rootPassword, dataDir: next.status.dataDir });
+      }
+      setConfirmReset(false);
+    } catch (error) {
+      setError(String(error));
+      setConfirmReset(false);
+    } finally {
+      setResetting(false);
+    }
+  }
+
   async function act(action: "start" | "stop") {
     setBusy(action);
     setError(null);
@@ -53,7 +84,10 @@ export default function MySqlPanel({ installed, onRunningChange }: {
       if (action === "start") {
         const next = await invoke<Started>("start_mysql");
         setStatus(next.status);
-        if (next.temporaryPassword) setPassword({ value: next.temporaryPassword, dataDir: next.status.dataDir });
+        if (next.temporaryPassword) { setPassword({ value: next.temporaryPassword, dataDir: next.status.dataDir }); setShowPassword(false); }
+        else if (next.status.rootPassword) setPassword({ value: next.status.rootPassword, dataDir: next.status.dataDir });
+        else if (next.status.rootPassword) setPassword({ value: next.status.rootPassword, dataDir: next.status.dataDir });
+        else if (next.status.ready && next.status.rootPasswordMissing) setPassword({ value: "", dataDir: next.status.dataDir });
         else if (next.status.ready) setPassword(previous => previous?.dataDir === next.status.dataDir ? previous : null);
       } else {
         setStatus(await invoke<Status>("stop_mysql"));
@@ -91,14 +125,43 @@ export default function MySqlPanel({ installed, onRunningChange }: {
       {message && <p className="notice error" role="alert">{message}</p>}
       {password && (
         <details className="disclosure credential">
-          <summary>Temporary root password</summary>
+          <summary>Saved root password</summary>
           <div className="disclosure-body">
-            <label>Temporary password
-              <input className="mono" value={password.value} readOnly autoComplete="off" spellCheck={false} onFocus={event => event.target.select()} />
-            </label>
-            <dl className="metadata"><div><dt>Data folder</dt><dd><code>{password.dataDir}</code></dd></div></dl>
-            <p className="note">Copy before closing Volt. Change it on first login.</p>
-            <div className="actions"><button type="button" onClick={() => setPassword(null)}>Dismiss</button></div>
+            {password.value ? (<>
+              <label>Root password
+                <span className="password-row">
+                  <input className="mono" value={password.value} readOnly autoComplete="off" spellCheck={false} type={showPassword ? "text" : "password"} onFocus={event => event.target.select()} />
+                  <button type="button" aria-pressed={showPassword} onClick={() => setShowPassword(previous => !previous)}>{showPassword ? "Hide" : "Show"}</button>
+                </span>
+              </label>
+              <dl className="metadata"><div><dt>Data folder</dt><dd><code>{password.dataDir}</code></dd></div></dl>
+              <p className="note">Saved in Volt for this MySQL data folder. Change it on first login; the saved copy stays available here.</p>
+              {confirmReset ? (
+                <div className="reset-confirm">
+                  <p className="notice error">Resetting will stop MySQL, generate a new temporary root password, and start MySQL again. The previous password will no longer work.</p>
+                  <div className="actions">
+                    <button type="button" disabled={resetting} onClick={() => void resetPassword()}>{resetting ? "Resetting…" : "Confirm reset"}</button>
+                    <button type="button" disabled={resetting} onClick={() => setConfirmReset(false)}>Cancel</button>
+                  </div>
+                </div>
+              ) : (
+                <div className="actions"><button type="button" disabled={resetting} onClick={() => setConfirmReset(true)}>Reset password</button></div>
+              )}
+            </>) : (<>
+              <p className="notice error" role="alert">Volt’s saved root password for this data folder is missing. MySQL was not reset. If the temporary password was already changed, use the current root password. Otherwise, use a password reset.</p>
+              <dl className="metadata"><div><dt>Data folder</dt><dd><code>{password.dataDir}</code></dd></div></dl>
+              {confirmReset ? (
+                <div className="reset-confirm">
+                  <p className="notice error">Resetting will stop MySQL, generate a new temporary root password, and start MySQL again. The previous password will no longer work.</p>
+                  <div className="actions">
+                    <button type="button" disabled={resetting} onClick={() => void resetPassword()}>{resetting ? "Resetting…" : "Confirm reset"}</button>
+                    <button type="button" disabled={resetting} onClick={() => setConfirmReset(false)}>Cancel</button>
+                  </div>
+                </div>
+              ) : (
+                <div className="actions"><button type="button" disabled={resetting} onClick={() => setConfirmReset(true)}>Reset password</button></div>
+              )}
+            </>)}
           </div>
         </details>
       )}

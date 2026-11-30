@@ -148,6 +148,13 @@ fn php_counter_survives_mysql_restart() {
     assert!(request(cookie, Some(&format!("token={token}"))).contains("303 See Other"));
     assert!(request(cookie, None).contains("Saved count: <strong>1</strong>"));
 
+    assert_eq!(
+        load_saved_root_password(&storage).as_deref(),
+        Some(password.as_str())
+    );
+    assert!(!mysql.status(&storage).root_password_missing);
+    fs::remove_file(root_password_path(&storage)).unwrap();
+    assert!(mysql.status(&storage).root_password_missing);
     let stopped = mysql.stop(&storage);
     assert!(
         !stopped.running && stopped.logs.contains("Shutdown complete"),
@@ -165,8 +172,57 @@ fn php_counter_survives_mysql_restart() {
         restarted.status.error,
         restarted.status.logs
     );
+    assert_eq!(
+        restarted.status.root_password.as_deref(),
+        Some(password.as_str())
+    );
+    assert_eq!(
+        load_saved_root_password(&storage).as_deref(),
+        Some(password.as_str())
+    );
     assert!(request(cookie, None).contains("Saved count: <strong>1</strong>"));
     apache.stop();
-    drop(mysql);
+    // Reset only the root password; no user-selectable password is involved.
+    let reset = mysql.reset_root_password(&storage, &mysql_dir);
+    assert!(
+        reset.status.ready,
+        "{:?}\n{}",
+        reset.status.error, reset.status.logs
+    );
+    let new_password = reset
+        .temporary_password
+        .expect("reset must issue a new root password");
+    assert_ne!(new_password, password);
+    assert_eq!(
+        load_saved_root_password(&storage).as_deref(),
+        Some(new_password.as_str())
+    );
+    assert_eq!(
+        reset.status.root_password.as_deref(),
+        Some(new_password.as_str())
+    );
+    // The old main password must no longer work; the new one must, and the application data survives.
+    let old_login = sql(&mysql_dir, "root", "Volt_Test_root-only-987", "SELECT 1;");
+    assert!(!old_login.status.success());
+    let new_login = sql(
+        &mysql_dir,
+        "root",
+        &new_password,
+        "SELECT COUNT(*) FROM volt_counter.counter;",
+    );
+    assert!(
+        new_login.status.success(),
+        "{}",
+        String::from_utf8_lossy(&new_login.stderr)
+    );
+    assert!(String::from_utf8_lossy(&new_login.stdout).contains('1'));
+    assert_eq!(
+        load_saved_root_password(&storage).as_deref(),
+        Some(new_password.as_str())
+    );
+    assert_eq!(reset.status.data_dir, storage);
+    // Server is left running for the drop below; stop it cleanly.
+    let stopped = mysql.stop(&storage);
+    assert!(!stopped.running, "{:?}", stopped.error);
     assert!(!accepts_connections());
 }

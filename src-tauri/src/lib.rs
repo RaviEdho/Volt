@@ -158,6 +158,22 @@ mod desktop {
     }
 
     #[tauri::command]
+    async fn reset_mysql_password(app: AppHandle) -> Result<mysql::Started, String> {
+        environment_task(app, move |app, root| {
+            let selection = runtime::load_selection(root)?;
+            let folder = resolve_runtime(root, Runtime::Mysql, &selection)?;
+            let active_version = runtime::active_version(root, Runtime::Mysql, &selection);
+            let data = app.state::<Layout>().mysql_data(active_version.as_deref());
+            let state = app.state::<Mutex<mysql::MySql>>();
+            let mut mysql = state
+                .lock()
+                .map_err(|_| "MySQL controller is unavailable.")?;
+            Ok(mysql.reset_root_password(&data, &folder))
+        })
+        .await
+    }
+
+    #[tauri::command]
     async fn stop_mysql(app: AppHandle) -> Result<mysql::Status, String> {
         mysql_task(app, mysql::MySql::stop).await
     }
@@ -372,6 +388,7 @@ mod desktop {
                 sync_project_hosts,
                 open_project,
                 start_mysql,
+                reset_mysql_password,
                 stop_mysql,
                 mysql_status,
                 environment_status,

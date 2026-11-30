@@ -83,7 +83,7 @@ With a current PHP 8.3+ build, Volt enables the bundled Laravel extensions for A
 ## Run MySQL
 
 1. Select an installed MySQL (5.7, 8.0, 8.4) or MariaDB 10.x version and turn on **MySQL server**. The server listens only at `127.0.0.1:3307`. Each exact version has its own data directory under `C:\Volt\data\mysql-versions\<version>`. The existing unversioned MySQL install still uses `C:\Volt\data\mysql`. A different data directory starts with its own databases and accounts; switching back restores the previous version’s data. Volt doesn’t move or upgrade databases between versions, or use Laragon’s data or option files.
-2. On the first start of a data directory, expand **Temporary root password**. Copy it before closing Volt. The password is shown only after initialization; Volt doesn’t save it. MySQL requires it to be changed before the first administrative session can run other statements.
+2. On the first start of a data directory, expand **Saved root password**. Volt saves the generated temporary root password beside that data directory, so it stays available to copy whenever you need it. Keep it private. MySQL requires it to be changed before the first administrative session can run other statements.
 3. In PowerShell, run the bundled MySQL client (replace the folder path). Enter the temporary password at the prompt, not as a command-line argument:
 
    ```powershell
@@ -94,7 +94,7 @@ With a current PHP 8.3+ build, Volt enables the bundled Laravel extensions for A
    ALTER USER USER() IDENTIFIED BY 'REPLACE_WITH_A_STRONG_ROOT_PASSWORD';
    ```
 
-If you close Volt before saving or changing the temporary password, see [MySQL’s root password reset instructions](https://dev.mysql.com/doc/refman/8.4/en/resetting-permissions.html) and use the Volt data directory shown in the app.
+If you change the temporary password, the copy saved by Volt is only a record of the generated temporary password and no longer works. If you need a fresh temporary password, expand **Saved root password**, choose **Reset password**, and confirm. Volt stops MySQL, generates a new temporary root password, starts MySQL again, and saves the new password beside the data directory. Your databases and accounts are not deleted. If you delete Volt’s saved password file, the panel shows a warning; it does not reset the password automatically. For a manual reset, see [MySQL’s root password reset instructions](https://dev.mysql.com/doc/refman/8.4/en/resetting-permissions.html) and use the Volt data directory shown in the app.
 
 Use a separate, database-scoped account for each project, not `root`. Use `127.0.0.1` as the application's database host and `3307` as the port. Turning off **MySQL server** or closing Volt normally stops its MySQL process without deleting data.
 
